@@ -1,0 +1,582 @@
+{% extends "base.html" %}
+{% block title %}Users - HostOps{% endblock %}
+{% block content %}
+<div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:16px;">
+  <div>
+    <h1 style="margin:0;">User Management</h1>
+    <div style="color:var(--muted); font-size:13px; margin-top:2px;">
+      ユーザーアカウントの作成・ロール変更・有効/無効の切り替え、およびユーザーごとのパスワード変更を管理します。
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <button type="button" class="btn" onclick="location.reload()">Refresh</button>
+    <button type="button" class="btn btn-primary" onclick="openAddUserModal()">+ Add User</button>
+  </div>
+</div>
+
+<div class="grid grid-4" style="margin-bottom:16px;">
+  <div class="card">
+    <div class="stat-label">Total Users</div>
+    <div class="stat-value">{{ user_summary.total }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Active</div>
+    <div class="stat-value" style="color:#4ade80;">{{ user_summary.active }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Inactive</div>
+    <div class="stat-value" style="color:{{ '#f87171' if user_summary.inactive > 0 else 'var(--muted)' }};">{{ user_summary.inactive }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Active Admins</div>
+    <div class="stat-value" style="color:#7dd3fc;">{{ user_summary.admins }}</div>
+  </div>
+</div>
+
+<div id="users-alert"></div>
+
+<div class="card">
+  <div class="form-row" style="justify-content:space-between; align-items:end;">
+    <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:end;">
+      <div class="field" style="min-width:220px;">
+        <label for="user-search">Search Username</label>
+        <input id="user-search" type="search" placeholder="Filter by username..." oninput="filterUsers()">
+      </div>
+      <div class="field">
+        <label for="user-role-filter">Role</label>
+        <select id="user-role-filter" onchange="filterUsers()">
+          <option value="">All roles</option>
+          <option value="admin">admin</option>
+          <option value="operator">operator</option>
+          <option value="viewer">viewer</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="user-status-filter">Status</label>
+        <select id="user-status-filter" onchange="filterUsers()">
+          <option value="">All status</option>
+          <option value="true">active</option>
+          <option value="false">inactive</option>
+        </select>
+      </div>
+    </div>
+    <span id="user-filter-count" class="mono" style="color:var(--muted);">{{ users | length }} / {{ users | length }} users</span>
+  </div>
+
+  <table id="users-table">
+    <thead>
+      <tr>
+        <th>Username</th>
+        <th>Role</th>
+        <th>Status</th>
+        <th>Passkeys</th>
+        <th>Created</th>
+        <th style="text-align:right;">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in users %}
+      <tr class="user-row"
+          data-user-id="{{ u.id }}"
+          data-username="{{ u.username }}"
+          data-role="{{ u.role }}"
+          data-active="{{ 'true' if u.is_active else 'false' }}">
+        <td>
+          <strong>{{ u.username }}</strong>
+          {% if u.id == user.id %}
+          <span class="badge badge-low" style="margin-left:6px;">you</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if u.role == 'admin' %}
+          <span class="badge badge-running">admin</span>
+          {% elif u.role == 'operator' %}
+          <span class="badge badge-pending">operator</span>
+          {% else %}
+          <span class="badge badge-skipped">{{ u.role }}</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if u.is_active %}
+          <span class="badge badge-online">active</span>
+          {% else %}
+          <span class="badge badge-offline">inactive</span>
+          {% endif %}
+        </td>
+        <td>
+          {% set pk_cnt = user_passkey_counts.get(u.id, 0) %}
+          <span class="badge {{ 'badge-online' if pk_cnt > 0 else 'badge-skipped' }}" id="user-pk-count-{{ u.id }}">{{ pk_cnt }}</span>
+        </td>
+        <td class="mono" style="color:var(--muted);">{{ u.created_at.strftime('%Y-%m-%d') }}</td>
+        <td style="text-align:right;">
+          <div style="display:inline-flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+            <button type="button"
+                    class="btn btn-sm"
+                    data-user-id="{{ u.id }}"
+                    data-username="{{ u.username }}"
+                    onclick="openUserPasskeysModal(this)">
+              Passkeys
+            </button>
+            <button type="button"
+                    class="btn btn-sm"
+                    data-user-id="{{ u.id }}"
+                    data-username="{{ u.username }}"
+                    data-role="{{ u.role }}"
+                    data-active="{{ 'true' if u.is_active else 'false' }}"
+                    data-self="{{ 'true' if u.id == user.id else 'false' }}"
+                    onclick="openEditUserModal(this)">
+              Edit
+            </button>
+            <button type="button"
+                    class="btn btn-sm"
+                    data-user-id="{{ u.id }}"
+                    data-username="{{ u.username }}"
+                    data-self="{{ 'true' if u.id == user.id else 'false' }}"
+                    onclick="openResetPasswordModal(this)">
+              Password
+            </button>
+            <button type="button"
+                    class="btn btn-sm btn-danger"
+                    data-user-id="{{ u.id }}"
+                    data-username="{{ u.username }}"
+                    onclick="delUser(this)"
+                    {% if u.id == user.id %}disabled title="自分自身は削除できません"{% endif %}>
+              Delete
+            </button>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div id="add-user-modal" class="modal-backdrop" onclick="if (event.target === this) closeModal('add-user-modal')">
+  <div class="modal-dialog" style="width:min(460px, 100%);">
+    <div class="modal-header">
+      <h3>Add User</h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('add-user-modal')">Close</button>
+    </div>
+    <div id="add-user-status"></div>
+    <form id="add-user-form" onsubmit="submitCreateUser(event)" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="field">
+        <label for="add-u-name">Username</label>
+        <input id="add-u-name" required minlength="2" maxlength="64" autocomplete="off" placeholder="operator01">
+      </div>
+      <div class="field">
+        <label for="add-u-role">Role</label>
+        <select id="add-u-role">
+          <option value="viewer">viewer</option>
+          <option value="operator">operator</option>
+          <option value="admin">admin</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="add-u-pass">Password</label>
+        <input id="add-u-pass" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6文字以上">
+      </div>
+      <div class="field">
+        <label for="add-u-pass-confirm">Confirm Password</label>
+        <input id="add-u-pass-confirm" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="パスワードを再入力">
+      </div>
+      <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+        <input id="add-u-active" type="checkbox" checked>
+        <span>Active (アカウントを有効状態で作成)</span>
+      </label>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button type="button" class="btn" onclick="closeModal('add-user-modal')">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="add-u-submit">Create User</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="edit-user-modal" class="modal-backdrop" onclick="if (event.target === this) closeModal('edit-user-modal')">
+  <div class="modal-dialog" style="width:min(440px, 100%);">
+    <div class="modal-header">
+      <h3>Edit User: <span id="edit-u-title" class="mono"></span></h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('edit-user-modal')">Close</button>
+    </div>
+    <div id="edit-u-note" class="alert" style="font-size:12px; margin-bottom:10px;"></div>
+    <div id="edit-user-status"></div>
+    <form id="edit-user-form" onsubmit="submitEditUser(event)" style="display:flex; flex-direction:column; gap:12px;">
+      <input type="hidden" id="edit-u-id">
+      <input type="hidden" id="edit-u-self">
+      <div class="field">
+        <label for="edit-u-username">Username</label>
+        <input id="edit-u-username" required minlength="2" maxlength="64" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="edit-u-role">Role</label>
+        <select id="edit-u-role">
+          <option value="viewer">viewer</option>
+          <option value="operator">operator</option>
+          <option value="admin">admin</option>
+        </select>
+      </div>
+      <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+        <input id="edit-u-active" type="checkbox">
+        <span>Active (無効化すると既存セッションも即時失効します)</span>
+      </label>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button type="button" class="btn" onclick="closeModal('edit-user-modal')">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="edit-u-submit">Save Changes</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="reset-password-modal" class="modal-backdrop" onclick="if (event.target === this) closeModal('reset-password-modal')">
+  <div class="modal-dialog" style="width:min(440px, 100%);">
+    <div class="modal-header">
+      <h3>Change Password: <span id="reset-u-title" class="mono"></span></h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('reset-password-modal')">Close</button>
+    </div>
+    <div id="reset-u-note" class="alert" style="font-size:12px; margin-bottom:10px;"></div>
+    <div id="reset-password-status"></div>
+    <form id="reset-password-form" onsubmit="submitResetPassword(event)" style="display:flex; flex-direction:column; gap:12px;">
+      <input type="hidden" id="reset-u-id">
+      <div class="field">
+        <label for="reset-u-pass">New Password</label>
+        <input id="reset-u-pass" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6文字以上">
+      </div>
+      <div class="field">
+        <label for="reset-u-pass-confirm">Confirm New Password</label>
+        <input id="reset-u-pass-confirm" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="新しいパスワードを再入力">
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button type="button" class="btn" onclick="closeModal('reset-password-modal')">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="reset-u-submit">Update Password</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="user-passkeys-modal" class="modal-backdrop" onclick="if (event.target === this) closeModal('user-passkeys-modal')">
+  <div class="modal-dialog" style="width:min(640px, 100%);">
+    <div class="modal-header">
+      <h3>Passkeys: <span id="pk-u-title" class="mono"></span></h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('user-passkeys-modal')">Close</button>
+    </div>
+    <div id="user-passkeys-status"></div>
+    <div id="user-passkeys-body" style="color:var(--muted);">読み込み中...</div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const TOTAL_USERS = {{ users | length }};
+
+function filterUsers() {
+  const q = (document.getElementById('user-search').value || '').trim().toLowerCase();
+  const role = document.getElementById('user-role-filter').value;
+  const active = document.getElementById('user-status-filter').value;
+  const rows = document.querySelectorAll('#users-table tbody tr.user-row');
+  let shown = 0;
+  rows.forEach((row) => {
+    const uname = (row.dataset.username || '').toLowerCase();
+    const r = row.dataset.role || '';
+    const act = row.dataset.active || '';
+    const ok = (!q || uname.includes(q)) && (!role || r === role) && (!active || act === active);
+    row.style.display = ok ? '' : 'none';
+    if (ok) shown += 1;
+  });
+  document.getElementById('user-filter-count').textContent = `${shown} / ${TOTAL_USERS} users`;
+}
+
+function openModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.add('open');
+}
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove('open');
+}
+
+function openAddUserModal() {
+  document.getElementById('add-user-form').reset();
+  document.getElementById('add-u-active').checked = true;
+  document.getElementById('add-user-status').innerHTML = '';
+  openModal('add-user-modal');
+  document.getElementById('add-u-name').focus();
+}
+
+async function submitCreateUser(ev) {
+  ev.preventDefault();
+  const statusEl = document.getElementById('add-user-status');
+  const submitBtn = document.getElementById('add-u-submit');
+  const username = document.getElementById('add-u-name').value.trim();
+  const role = document.getElementById('add-u-role').value;
+  const password = document.getElementById('add-u-pass').value;
+  const confirmVal = document.getElementById('add-u-pass-confirm').value;
+  const isActive = document.getElementById('add-u-active').checked;
+
+  if (password.length < 6) {
+    statusEl.innerHTML = '<div class="alert alert-error">パスワードは6文字以上で入力してください。</div>';
+    return;
+  }
+  if (password !== confirmVal) {
+    statusEl.innerHTML = '<div class="alert alert-error">パスワード（確認）が一致しません。</div>';
+    return;
+  }
+  submitBtn.disabled = true;
+  statusEl.innerHTML = '';
+  try {
+    const res = await fetch('/api/v1/users', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username, password, role, is_active: isActive}),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok) {
+      location.reload();
+    } else {
+      statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'ユーザーの作成に失敗しました'))}</div>`;
+    }
+  } catch (err) {
+    statusEl.innerHTML = '<div class="alert alert-error">通信エラーが発生しました。</div>';
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+function openEditUserModal(btn) {
+  const ds = btn.dataset;
+  const isSelf = ds.self === 'true';
+  const form = document.getElementById('edit-user-form');
+  document.getElementById('edit-u-id').value = ds.userId;
+  document.getElementById('edit-u-self').value = isSelf ? 'true' : 'false';
+  document.getElementById('edit-u-title').textContent = ds.username || '';
+  const usernameEl = document.getElementById('edit-u-username');
+  const roleEl = document.getElementById('edit-u-role');
+  const activeEl = document.getElementById('edit-u-active');
+  const noteEl = document.getElementById('edit-u-note');
+  usernameEl.value = ds.username || '';
+  roleEl.value = ds.role || 'viewer';
+  activeEl.checked = ds.active === 'true';
+  roleEl.disabled = isSelf;
+  activeEl.disabled = isSelf;
+  form.dataset.origUsername = ds.username || '';
+  form.dataset.origRole = ds.role || 'viewer';
+  form.dataset.origActive = ds.active === 'true' ? 'true' : 'false';
+  if (isSelf) {
+    noteEl.textContent = '自分自身のロール・有効状態は変更できません。ユーザー名のみ変更でき、現在のブラウザセッションは維持されます（他端末のセッションは失効します）。';
+  } else {
+    noteEl.textContent = 'ユーザー名・ロールの変更または無効化を行うと、対象ユーザーの既存セッションは即時失効します。';
+  }
+  document.getElementById('edit-user-status').innerHTML = '';
+  openModal('edit-user-modal');
+  usernameEl.focus();
+}
+
+async function submitEditUser(ev) {
+  ev.preventDefault();
+  const form = document.getElementById('edit-user-form');
+  const userId = document.getElementById('edit-u-id').value;
+  const isSelf = document.getElementById('edit-u-self').value === 'true';
+  const statusEl = document.getElementById('edit-user-status');
+  const submitBtn = document.getElementById('edit-u-submit');
+  const username = document.getElementById('edit-u-username').value.trim();
+  const role = document.getElementById('edit-u-role').value;
+  const isActive = document.getElementById('edit-u-active').checked;
+
+  if (username.length < 2 || username.length > 64) {
+    statusEl.innerHTML = '<div class="alert alert-error">ユーザー名は2〜64文字で入力してください。</div>';
+    return;
+  }
+  if (/\s/.test(username)) {
+    statusEl.innerHTML = '<div class="alert alert-error">ユーザー名に空白文字は使用できません。</div>';
+    return;
+  }
+
+  let payload;
+  if (isSelf) {
+    if (username === form.dataset.origUsername) {
+      statusEl.innerHTML = '<div class="alert">ユーザー名が変更されていません。</div>';
+      return;
+    }
+    payload = {username};
+  } else {
+    const changed = (
+      username !== form.dataset.origUsername ||
+      role !== form.dataset.origRole ||
+      String(isActive) !== form.dataset.origActive
+    );
+    if (!changed) {
+      statusEl.innerHTML = '<div class="alert">変更内容がありません。</div>';
+      return;
+    }
+    payload = {username, role, is_active: isActive};
+  }
+
+  submitBtn.disabled = true;
+  statusEl.innerHTML = '';
+  try {
+    const res = await fetch(`/api/v1/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok) {
+      location.reload();
+    } else {
+      statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'ユーザー情報の更新に失敗しました'))}</div>`;
+    }
+  } catch (err) {
+    statusEl.innerHTML = '<div class="alert alert-error">通信エラーが発生しました。</div>';
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+function openResetPasswordModal(btn) {
+  const ds = btn.dataset;
+  document.getElementById('reset-password-form').reset();
+  document.getElementById('reset-u-id').value = ds.userId;
+  document.getElementById('reset-u-title').textContent = ds.username || '';
+  document.getElementById('reset-password-status').innerHTML = '';
+  const noteEl = document.getElementById('reset-u-note');
+  if (ds.self === 'true') {
+    noteEl.textContent = '自身のパスワードを変更します。現在のブラウザセッションは維持され、他端末のセッションは即時失効します。';
+  } else {
+    noteEl.textContent = '対象ユーザーのパスワードを強制変更します。対象ユーザーの既存ログインセッションは即時失効します。';
+  }
+  openModal('reset-password-modal');
+  document.getElementById('reset-u-pass').focus();
+}
+
+async function submitResetPassword(ev) {
+  ev.preventDefault();
+  const userId = document.getElementById('reset-u-id').value;
+  const statusEl = document.getElementById('reset-password-status');
+  const submitBtn = document.getElementById('reset-u-submit');
+  const pw = document.getElementById('reset-u-pass').value;
+  const confirmVal = document.getElementById('reset-u-pass-confirm').value;
+
+  if (pw.length < 6) {
+    statusEl.innerHTML = '<div class="alert alert-error">新しいパスワードは6文字以上で入力してください。</div>';
+    return;
+  }
+  if (pw !== confirmVal) {
+    statusEl.innerHTML = '<div class="alert alert-error">新しいパスワード（確認）が一致しません。</div>';
+    return;
+  }
+  submitBtn.disabled = true;
+  statusEl.innerHTML = '';
+  try {
+    const res = await fetch(`/api/v1/users/${encodeURIComponent(userId)}/password`, {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({new_password: pw}),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok) {
+      statusEl.innerHTML = '<div class="alert alert-ok">パスワードを変更しました。</div>';
+      setTimeout(() => location.reload(), 600);
+    } else {
+      statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'パスワード変更に失敗しました'))}</div>`;
+    }
+  } catch (err) {
+    statusEl.innerHTML = '<div class="alert alert-error">通信エラーが発生しました。</div>';
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+async function delUser(btn) {
+  const ds = btn.dataset;
+  if (!confirm(`ユーザー "${ds.username}" を削除しますか？`)) return;
+  const alertEl = document.getElementById('users-alert');
+  alertEl.innerHTML = '';
+  const res = await fetch(`/api/v1/users/${encodeURIComponent(ds.userId)}`, {method: 'DELETE'});
+  if (res.ok) {
+    location.reload();
+  } else {
+    const data = await res.json().catch(() => null);
+    alertEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'ユーザーの削除に失敗しました'))}</div>`;
+  }
+}
+
+async function openUserPasskeysModal(btn) {
+  const ds = btn.dataset;
+  const userId = ds.userId;
+  const username = ds.username || '';
+  document.getElementById('pk-u-title').textContent = username;
+  document.getElementById('user-passkeys-status').innerHTML = '';
+  document.getElementById('user-passkeys-body').innerHTML = '<p style="color:var(--muted);">読み込み中...</p>';
+  openModal('user-passkeys-modal');
+  await loadUserPasskeys(userId);
+}
+
+async function loadUserPasskeys(userId) {
+  const statusEl = document.getElementById('user-passkeys-status');
+  const bodyEl = document.getElementById('user-passkeys-body');
+  try {
+    const res = await fetch(`/api/v1/users/${encodeURIComponent(userId)}/passkeys`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) {
+      throw new Error(formatApiError(data, 'Passkey 一覧の取得に失敗しました'));
+    }
+    const items = data.passkeys || [];
+    const badge = document.getElementById(`user-pk-count-${userId}`);
+    if (badge) {
+      badge.textContent = String(items.length);
+      badge.className = `badge ${items.length > 0 ? 'badge-online' : 'badge-skipped'}`;
+    }
+    if (!items.length) {
+      bodyEl.innerHTML = '<p style="color:var(--muted); margin:4px 0;">登録済みの Passkey はありません。</p>';
+      return;
+    }
+    const rowsHtml = items.map(pk => {
+      const transports = (pk.transports || []).length ? pk.transports.join(', ') : '-';
+      const created = pk.created_at ? pk.created_at.slice(0, 16).replace('T', ' ') + ' UTC' : '-';
+      const lastUsed = pk.last_used_at ? pk.last_used_at.slice(0, 16).replace('T', ' ') + ' UTC' : '-';
+      return `
+        <tr>
+          <td><strong>${escHtml(pk.name)}</strong></td>
+          <td class="mono" style="color:var(--muted);">${escHtml(transports)}</td>
+          <td class="mono" style="color:var(--muted);">${escHtml(created)}</td>
+          <td class="mono" style="color:var(--muted);">${escHtml(lastUsed)}</td>
+          <td style="text-align:right;">
+            <button type="button" class="btn btn-sm btn-danger" data-pk-id="${escHtml(pk.id)}" data-pk-name="${escHtml(pk.name)}" data-user-id="${escHtml(userId)}" onclick="adminDeletePasskey(this)">Delete</button>
+          </td>
+        </tr>`;
+    }).join('');
+    bodyEl.innerHTML = `
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Transports</th><th>Created</th><th>Last Used</th><th style="text-align:right;">Action</th></tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
+  } catch (err) {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(err && err.message ? err.message : 'Passkey の読み込みに失敗しました')}</div>`;
+    bodyEl.innerHTML = '';
+  }
+}
+
+async function adminDeletePasskey(btn) {
+  const { pkId, pkName, userId } = btn.dataset;
+  if (!confirm(`Passkey "${pkName}" を削除しますか？`)) return;
+  const statusEl = document.getElementById('user-passkeys-status');
+  statusEl.innerHTML = '';
+  const res = await fetch(`/api/v1/auth/passkey/${encodeURIComponent(pkId)}`, {method: 'DELETE'});
+  const data = await res.json().catch(() => null);
+  if (res.ok) {
+    statusEl.innerHTML = '<div class="alert alert-ok">Passkey を削除しました。</div>';
+    await loadUserPasskeys(userId);
+  } else {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'Passkey の削除に失敗しました'))}</div>`;
+  }
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    ['add-user-modal', 'edit-user-modal', 'reset-password-modal', 'user-passkeys-modal'].forEach(closeModal);
+  }
+});
+</script>
+{% endblock %}

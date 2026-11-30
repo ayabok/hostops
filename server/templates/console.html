@@ -1,0 +1,290 @@
+{% extends "base.html" %}
+{% block title %}Console ({{ console_user }}@{{ console_host_name }}) - HostOps{% endblock %}
+{% block head_extra %}
+  <link rel="stylesheet" href="/static/vendor/xterm.min.css">
+  <script src="/static/vendor/xterm.min.js"></script>
+  <script src="/static/vendor/addon-fit.min.js"></script>
+  <script src="/static/console_mosh.js"></script>
+{% endblock %}
+{% block content %}
+<div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
+  <div>
+    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <h1 style="margin:0;">SSH Console</h1>
+      <span class="badge badge-low mono">{{ console_user }}@{{ host.name if host else console_host_name }}</span>
+      {% if host %}
+      <span class="badge badge-{{ host.status }}">{{ host.status }}</span>
+      {% else %}
+      <span class="badge badge-offline">unregistered</span>
+      {% endif %}
+    </div>
+    <div class="mono" style="color:var(--muted); margin-top:4px; font-size:12px;">
+      {% if host %}
+      Target Host: {{ host.hostname or host.name }} ({{ host.endpoint_url or ('reverse' ~ (' (' ~ host.last_connected_ip ~ ')' if host.last_connected_ip else '')) }}) &middot; OS User: {{ console_user }}
+      {% else %}
+      Configured target host "{{ console_host_name }}" is not registered in HostOps.
+      {% endif %}
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    {% if host %}
+    <a href="/hosts/{{ host.id }}" class="btn">Host Details</a>
+    {% endif %}
+    <a href="/hosts" class="btn">All Hosts</a>
+  </div>
+</div>
+
+{% if not host %}
+<div class="alert alert-error" style="margin-bottom:14px;">
+  対象ホスト <strong class="mono">{{ console_host_name }}</strong> が Hosts に登録されていないため接続できません。
+  <a href="/hosts">Hosts 画面</a> からホストを登録してください。
+</div>
+{% elif host.status != 'online' %}
+<div class="alert alert-error" style="margin-bottom:14px;">
+  対象ホスト <strong class="mono">{{ host.name }}</strong> の現在のステータスは <strong class="mono">{{ host.status }}</strong> です。エージェントが停止している場合は接続できません。
+</div>
+{% elif not host.console_enabled %}
+<div class="alert alert-error" style="margin-bottom:14px;">
+  対象ホスト <strong class="mono">{{ host.name }}</strong> ではエージェントの Remote Console が無効化されています。
+</div>
+{% endif %}
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <button id="sshc-conn-btn" class="btn btn-primary" onclick="connectSshConsole()" {% if not host %}disabled{% endif %}>Connect</button>
+      <button id="sshc-disc-btn" class="btn btn-danger" onclick="disconnectSshConsole()" disabled>End Session</button>
+      <button id="sshc-reconn-btn" class="btn" onclick="reconnectSshConsole()" {% if not host %}disabled{% endif %}>Reconnect</button>
+      <button id="sshc-new-btn" class="btn" onclick="newSshConsoleSession()" {% if not host %}disabled{% endif %}>New Session</button>
+      <span id="sshc-status" class="mono" style="color:var(--muted);">Disconnected</span>
+    </div>
+    <span class="mono" style="color:var(--muted); font-size:12px;">Persistent Mosh-SSP PTY &middot; All console sessions are recorded in Audit Logs.</span>
+  </div>
+  <div id="sshc-sessions-bar" style="display:none; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:10px; padding:6px 10px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px; font-size:12px;"></div>
+  <div id="ssh-terminal" class="term-container" style="height:calc(100vh - 260px); min-height:460px;"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const HAS_CONSOLE_HOST = {{ 'true' if host else 'false' }};
+const CAN_AUTO_CONNECT = {{ 'true' if host and host.status == 'online' and host.console_enabled else 'false' }};
+const SSH_STORAGE_KEY = 'hostops.console.ssh';
+let sshTerm = null;
+let sshFitAddon = null;
+let sshMoshClient = null;
+let sshResizeBound = false;
+
+function ensureSshTerm() {
+  const container = document.getElementById('ssh-terminal');
+  if (!sshTerm) {
+    sshTerm = new Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: 'Menlo, Consolas, monospace',
+      theme: { background: '#000000' }
+    });
+    sshFitAddon = new FitAddon.FitAddon();
+    sshTerm.loadAddon(sshFitAddon);
+    sshTerm.open(container);
+    sshFitAddon.fit();
+    sshTerm.onData(data => {
+      if (sshMoshClient) {
+        sshMoshClient.sendInput(data);
+      }
+    });
+    if (!sshResizeBound) {
+      sshResizeBound = true;
+      window.addEventListener('resize', refitSshConsole);
+    }
+  } else {
+    sshFitAddon.fit();
+  }
+}
+
+function ensureSshMoshClient() {
+  if (sshMoshClient) return sshMoshClient;
+  sshMoshClient = new HostOpsMoshConsole({
+    storageKey: SSH_STORAGE_KEY,
+    getDims: () => ({ cols: sshTerm ? sshTerm.cols : 120, rows: sshTerm ? sshTerm.rows : 36 }),
+    buildWsUrl: ({ protocol, sessionId, lastSeq, cols, rows }) => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const qs = new URLSearchParams({
+        protocol,
+        cols: String(cols),
+        rows: String(rows),
+        last_seq: String(lastSeq || 0),
+      });
+      if (sessionId) qs.set('session_id', sessionId);
+      return `${proto}//${location.host}/ws/console?${qs.toString()}`;
+    },
+    onBeforeReplay: () => {
+      if (sshTerm) sshTerm.clear();
+    },
+    onOutput: (text) => {
+      if (sshTerm && text) sshTerm.write(text);
+    },
+    onSessionReady: () => {
+      refitSshConsole();
+      if (sshTerm) sshTerm.focus();
+      refreshSshSessions();
+    },
+    onSessionEnded: (msg) => {
+      if (sshTerm) {
+        sshTerm.write(`\r\n[session ended: ${msg.reason || 'exited'}]\r\n`);
+      }
+      refreshSshSessions();
+    },
+    onNotice: (msg) => {
+      if (sshTerm) sshTerm.write(`\r\n[${msg}]\r\n`);
+    },
+    onError: (msg) => {
+      if (sshTerm) sshTerm.write(`\r\n[console error: ${msg.message || msg.code || 'error'}]\r\n`);
+      refreshSshSessions();
+    },
+    onStatusChange: (state, info) => {
+      const stEl = document.getElementById('sshc-status');
+      const connBtn = document.getElementById('sshc-conn-btn');
+      const discBtn = document.getElementById('sshc-disc-btn');
+      const sidShort = info && info.sessionId ? ` [${info.sessionId.slice(0, 10)}]` : '';
+      const rttStr = info && typeof info.rttMs === 'number' ? ` (${info.rttMs}ms)` : '';
+      let label = 'Disconnected';
+      if (state === 'connecting') label = `Connecting...${sidShort}`;
+      else if (state === 'connected') label = (info && info.legacy ? 'Connected (legacy)' : `Connected${sidShort}${rttStr}`);
+      else if (state === 'reconnecting') label = `Reconnecting (#${(info && info.attempt) || 1})${sidShort}...`;
+      else if (state === 'superseded') label = `Superseded (active in another tab)${sidShort}`;
+      else if (state === 'ended') label = 'Session Ended';
+      else if (info && info.error) label = `Error: ${info.error}`;
+      if (stEl) stEl.textContent = label;
+
+      const active = state === 'connecting' || state === 'connected' || state === 'reconnecting';
+      const hasStored = !!(sshMoshClient && sshMoshClient.getStoredSessionId());
+      if (connBtn) {
+        connBtn.disabled = !HAS_CONSOLE_HOST || active;
+        connBtn.textContent = hasStored ? 'Resume' : 'Connect';
+      }
+      if (discBtn) {
+        discBtn.disabled = !(active || hasStored);
+      }
+    }
+  });
+  return sshMoshClient;
+}
+
+function refitSshConsole() {
+  if (!sshFitAddon || !sshTerm) return;
+  const doFit = () => {
+    if (!sshFitAddon || !sshTerm) return;
+    sshFitAddon.fit();
+    if (sshMoshClient) {
+      sshMoshClient.sendResize(sshTerm.cols, sshTerm.rows);
+    }
+  };
+  setTimeout(doFit, 60);
+  setTimeout(doFit, 230);
+}
+
+function connectSshConsole(opts) {
+  if (!HAS_CONSOLE_HOST) return;
+  ensureSshTerm();
+  const client = ensureSshMoshClient();
+  client.connect(opts || {});
+}
+
+function disconnectSshConsole() {
+  const client = ensureSshMoshClient();
+  const sid = client.getStoredSessionId();
+  const wasOpen = client.isConnected();
+  if (client.isConnectingOrActive() || wasOpen) {
+    client.terminate();
+  }
+  if (!wasOpen && sid) {
+    terminateSshSessionById(sid);
+  }
+}
+
+function reconnectSshConsole() {
+  if (!HAS_CONSOLE_HOST) return;
+  ensureSshTerm();
+  const client = ensureSshMoshClient();
+  const sid = client.getStoredSessionId();
+  if (client.isConnectingOrActive()) {
+    client.detach();
+  }
+  client.connect(sid ? { resumeSessionId: sid } : {});
+}
+
+function newSshConsoleSession() {
+  if (!HAS_CONSOLE_HOST) return;
+  if (!confirm('Start a new independent shell session? Existing detached sessions remain active until ended.')) return;
+  connectSshConsole({ forceNew: true });
+}
+
+async function refreshSshSessions() {
+  if (!HAS_CONSOLE_HOST) return;
+  const bar = document.getElementById('sshc-sessions-bar');
+  if (!bar) return;
+  try {
+    const res = await fetch('/api/v1/console/sessions');
+    if (!res.ok) return;
+    const data = await res.json();
+    const sessions = (data.sessions || []).filter(s => s.kind === 'host');
+    if (!sessions.length) {
+      bar.style.display = 'none';
+      bar.innerHTML = '';
+      return;
+    }
+    const curSid = sshMoshClient ? sshMoshClient.sessionId : '';
+    bar.style.display = 'flex';
+    bar.innerHTML = '<span class="mono" style="color:var(--muted);">Active Sessions:</span>';
+    sessions.forEach(s => {
+      const wrap = document.createElement('span');
+      wrap.className = 'mono';
+      wrap.style.cssText = 'display:inline-flex; align-items:center; gap:6px; padding:2px 8px; border:1px solid var(--border); border-radius:4px; background:var(--surface);';
+      const isCur = curSid && curSid === s.session_id && sshMoshClient && sshMoshClient.isConnected();
+      const stLabel = isCur ? 'current' : (s.attached ? 'attached elsewhere' : 'detached');
+      const txt = document.createElement('span');
+      txt.textContent = `${s.session_id.slice(0, 10)} (${s.user || 'default'}, ${stLabel})`;
+      wrap.appendChild(txt);
+      if (!isCur) {
+        const resBtn = document.createElement('button');
+        resBtn.type = 'button';
+        resBtn.className = 'btn btn-sm';
+        resBtn.textContent = 'Resume';
+        resBtn.onclick = () => connectSshConsole({ resumeSessionId: s.session_id });
+        wrap.appendChild(resBtn);
+      }
+      const endBtn = document.createElement('button');
+      endBtn.type = 'button';
+      endBtn.className = 'btn btn-sm btn-danger';
+      endBtn.textContent = 'End';
+      endBtn.onclick = () => terminateSshSessionById(s.session_id);
+      wrap.appendChild(endBtn);
+      bar.appendChild(wrap);
+    });
+  } catch (_) {}
+}
+
+async function terminateSshSessionById(sid) {
+  try {
+    await fetch(`/api/v1/console/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+    if (sshMoshClient && sshMoshClient.getStoredSessionId() === sid) {
+      try { localStorage.removeItem(SSH_STORAGE_KEY); } catch (_) {}
+      sshMoshClient.sessionId = '';
+      sshMoshClient.attachedSessionId = '';
+    }
+    refreshSshSessions();
+  } catch (_) {}
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  if (HAS_CONSOLE_HOST) {
+    ensureSshMoshClient();
+    refreshSshSessions();
+  }
+  if (CAN_AUTO_CONNECT) {
+    connectSshConsole();
+  }
+});
+</script>
+{% endblock %}

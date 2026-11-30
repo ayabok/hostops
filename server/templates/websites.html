@@ -1,0 +1,989 @@
+{% extends "base.html" %}
+{% block title %}Websites - HostOps{% endblock %}
+{% block head_extra %}
+  <script src="/static/vendor/chart.umd.min.js"></script>
+{% endblock %}
+{% block content %}
+<div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:16px;">
+  <div>
+    <h1 style="margin:0;">Websites</h1>
+    <div style="color:var(--muted); font-size:13px; margin-top:2px;">
+      監視対象ウェブサイトの稼働状況・TLS 証明書有効期限・ホストメトリクス・ミドルウェア SBOM / CVE を一元管理します。
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <button type="button" class="btn" onclick="loadWebsites()">Refresh</button>
+    {% if user.role in ('admin', 'operator') %}
+    <button type="button" id="btn-check-all" class="btn" onclick="checkAllWebsites()">Check All Now</button>
+    {% endif %}
+    {% if user.role == 'admin' %}
+    <button type="button" class="btn btn-primary" onclick="openCreateForm()">+ Add Website</button>
+    {% endif %}
+  </div>
+</div>
+
+<div id="w-banner-msg"></div>
+
+<div class="grid grid-4" style="margin-bottom: 16px;">
+  <div class="card">
+    <div class="stat-label">Monitored Websites</div>
+    <div class="stat-value" id="kpi-up">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-up-sub">-</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">TLS Certificates</div>
+    <div class="stat-value" id="kpi-tls">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-tls-sub">-</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Middleware Crit/High CVEs</div>
+    <div class="stat-value" id="kpi-cve" style="color:#f87171;">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-cve-sub">across linked hosts</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Linked Hosts</div>
+    <div class="stat-value" id="kpi-hosts">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-hosts-sub">-</div>
+  </div>
+</div>
+
+{% if user.role == 'admin' %}
+<div id="website-form-panel" class="card" style="display:none; margin-bottom:16px; border-color:var(--accent);">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+    <h2 id="w-form-title" style="margin:0;">Register Website</h2>
+    <button type="button" class="btn btn-sm" onclick="closeWebsiteForm()">Close</button>
+  </div>
+  <div id="w-form-msg"></div>
+  <form id="website-form" onsubmit="return submitWebsiteForm(event)">
+    <input type="hidden" id="w-edit-id" value="">
+    <div class="form-row">
+      <div class="field" style="flex:1; min-width:180px;">
+        <label>Display Name</label>
+        <input id="w-name" placeholder="portal-prod" required maxlength="128">
+      </div>
+      <div class="field" style="flex:2; min-width:260px;">
+        <label>Target URL</label>
+        <div style="display:flex; gap:6px;">
+          <input id="w-url" value="https://" placeholder="https://example.com/" required maxlength="512" style="flex:1;">
+          <button type="button" class="btn btn-sm" onclick="suggestHost()">Auto-detect Host</button>
+        </div>
+      </div>
+      <div class="field" style="flex:1; min-width:180px;">
+        <label>Linked Host (Metrics &amp; SBOM)</label>
+        <select id="w-host">
+          <option value="">(Unlinked)</option>
+          {% for h in hosts %}
+          <option value="{{ h.id }}">{{ h.name }}{% if h.hostname %} ({{ h.hostname }}){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <div class="field" style="width:110px;">
+        <label>Method</label>
+        <select id="w-method">
+          <option value="GET">GET</option>
+          <option value="HEAD">HEAD</option>
+        </select>
+      </div>
+      <div class="field" style="width:150px;">
+        <label>Expected Status</label>
+        <input id="w-status" value="200-399" placeholder="200-399">
+      </div>
+      <div class="field" style="width:130px;">
+        <label>Interval (sec)</label>
+        <input id="w-interval" type="number" min="15" max="3600" value="{{ settings.website_default_interval_sec }}">
+      </div>
+      <div class="field" style="flex:1; min-width:180px;">
+        <label>Tags (comma separated)</label>
+        <input id="w-tags" placeholder="prod, external">
+      </div>
+    </div>
+
+    <details id="w-adv-details" style="margin:6px 0 12px 0;">
+      <summary style="cursor:pointer; font-size:13px; color:var(--muted);">Advanced Options (Basic 認証 / キーワード検証 / TLS 閾値 / ミドルウェア手動指定)</summary>
+      <div style="padding-top:10px;">
+        <div class="form-row">
+          <div class="field" style="flex:1; min-width:180px;">
+            <label>HTTP Basic Auth Username (optional)</label>
+            <input id="w-basic-user" autocomplete="off" placeholder="admin (空欄なら Basic 認証なし)" maxlength="256">
+          </div>
+          <div class="field" style="flex:1; min-width:180px;">
+            <label>HTTP Basic Auth Password</label>
+            <input id="w-basic-pass" type="password" autocomplete="new-password" placeholder="password" maxlength="512">
+          </div>
+          <label id="w-clear-basic-wrap" style="display:none; gap:6px; align-items:center; padding-bottom:6px; font-size:13px;">
+            <input type="checkbox" id="w-clear-basic-auth" onchange="toggleClearBasicAuth()"> Clear Basic Auth
+          </label>
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1; min-width:180px;">
+            <label>Expected Body Keyword (GET only, optional)</label>
+            <input id="w-keyword" placeholder="HostOps" maxlength="256">
+          </div>
+          <div class="field" style="width:120px;">
+            <label>Timeout (sec)</label>
+            <input id="w-timeout" type="number" min="2" max="30" value="{{ settings.website_default_timeout_sec }}">
+          </div>
+          <div class="field" style="width:140px;">
+            <label>TLS Warn (days)</label>
+            <input id="w-tls-warn" type="number" min="1" max="365" value="{{ settings.website_tls_warn_days }}">
+          </div>
+          <div class="field" style="width:140px;">
+            <label>TLS Critical (days)</label>
+            <input id="w-tls-crit" type="number" min="0" max="365" value="{{ settings.website_tls_critical_days }}">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1; min-width:260px;">
+            <label>Custom Middleware Packages (comma separated; blank = auto-detect from host SBOM)</label>
+            <input id="w-mw-patterns" placeholder="nginx, openssl, gunicorn, fastapi">
+          </div>
+          <div class="field" style="flex:1; min-width:200px;">
+            <label>Notes</label>
+            <input id="w-notes" placeholder="用途・担当者メモ" maxlength="2000">
+          </div>
+        </div>
+        <div style="display:flex; gap:16px; flex-wrap:wrap; margin-top:4px; font-size:13px;">
+          <label style="display:flex; gap:6px; align-items:center;"><input type="checkbox" id="w-follow-redirects" checked> Follow Redirects</label>
+          <label style="display:flex; gap:6px; align-items:center;"><input type="checkbox" id="w-tls-verify" checked> Verify TLS Certificate</label>
+          <label style="display:flex; gap:6px; align-items:center;"><input type="checkbox" id="w-enabled" checked> Monitoring Enabled</label>
+        </div>
+      </div>
+    </details>
+
+    <div class="form-row" style="margin-bottom:0; justify-content:flex-end;">
+      <button type="button" class="btn" onclick="closeWebsiteForm()">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="w-submit-btn">Save &amp; Check</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+
+<div class="card" style="margin-bottom:16px;">
+  <div class="form-row" style="margin-bottom:0;">
+    <div class="field" style="flex:2; min-width:200px;">
+      <label>Search (Name / URL / Host / Middleware / Issuer)</label>
+      <input id="f-q" oninput="renderWebsites()" placeholder="nginx, example.com, app-01...">
+    </div>
+    <div class="field">
+      <label>Availability</label>
+      <select id="f-status" onchange="renderWebsites()">
+        <option value="all">All</option>
+        <option value="up">UP</option>
+        <option value="degraded">Degraded</option>
+        <option value="down">Down</option>
+        <option value="pending">Pending</option>
+        <option value="paused">Paused</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>TLS Status</label>
+      <select id="f-tls" onchange="renderWebsites()">
+        <option value="all">All</option>
+        <option value="issues">Issues (Warn/Crit/Expired/Invalid)</option>
+        <option value="ok">OK</option>
+        <option value="none">HTTP only</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Host</label>
+      <select id="f-host" onchange="renderWebsites()">
+        <option value="all">All Hosts</option>
+        <option value="unlinked">(Unlinked)</option>
+        {% for h in hosts %}
+        <option value="{{ h.id }}" {% if initial_host_id == h.id %}selected{% endif %}>{{ h.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label>Sort by</label>
+      <select id="f-sort" onchange="renderWebsites()">
+        <option value="issues">Issues First</option>
+        <option value="tls_expiry">TLS Expiry (Soonest)</option>
+        <option value="name">Name</option>
+        <option value="latency">Response Time</option>
+        <option value="cves">Middleware CVEs</option>
+      </select>
+    </div>
+    <label style="display:flex; gap:6px; align-items:center; padding-bottom:6px; font-size:13px;">
+      <input id="f-vuln" type="checkbox" onchange="renderWebsites()"> Vulnerable Middleware Only
+    </label>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+    <span id="w-count" style="color:var(--muted); font-size:13px;">Loading...</span>
+    <span id="w-last-refresh" class="mono" style="color:var(--muted);"></span>
+  </div>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Website</th>
+          <th>Availability</th>
+          <th>TLS Certificate</th>
+          <th>Host &amp; Metrics</th>
+          <th>Middleware SBOM &amp; CVEs</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="w-tbody"></tbody>
+    </table>
+  </div>
+</div>
+
+<div id="website-backdrop" class="ai-drawer-backdrop" onclick="closeDetailDrawer()"></div>
+<aside id="website-drawer" class="ai-drawer website-drawer" aria-hidden="true">
+  <div class="ai-header">
+    <div class="ai-title-row">
+      <strong id="d-title">Website Detail</strong>
+      <span class="badge" id="d-status-badge">-</span>
+      <span class="mono" id="d-url" style="font-size:12px; color:var(--muted);"></span>
+    </div>
+    <div style="display:flex; gap:6px;">
+      {% if user.role in ('admin', 'operator') %}
+      <button type="button" class="btn btn-sm btn-primary" id="d-check-btn" onclick="checkCurrentDetailSite()">Check Now</button>
+      {% endif %}
+      <button type="button" class="btn btn-sm" onclick="closeDetailDrawer()">Close</button>
+    </div>
+  </div>
+  <div class="tabs" style="padding:0 16px; margin-bottom:0; background:var(--surface-alt);">
+    <button type="button" class="tab-btn active" data-dtab="overview" onclick="switchDetailTab('overview')">Availability &amp; Host Metrics</button>
+    <button type="button" class="tab-btn" data-dtab="tls" onclick="switchDetailTab('tls')">TLS Certificate</button>
+    <button type="button" class="tab-btn" data-dtab="middleware" onclick="switchDetailTab('middleware')">Middleware SBOM &amp; CVEs</button>
+  </div>
+  <div class="website-drawer-body">
+    <section id="dtab-overview" class="tab-panel active">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="btn btn-sm" onclick="reloadDetailRange('1h')">1h</button>
+          <button type="button" class="btn btn-sm" onclick="reloadDetailRange('6h')">6h</button>
+          <button type="button" class="btn btn-sm" onclick="reloadDetailRange('24h')">24h</button>
+          <button type="button" class="btn btn-sm" onclick="reloadDetailRange('7d')">7d</button>
+        </div>
+        <span id="d-range-label" class="mono" style="color:var(--muted);"></span>
+      </div>
+      <div class="grid grid-4" style="margin-bottom:14px;">
+        <div class="card"><div class="stat-label">24h Uptime</div><div class="stat-value" style="font-size:20px;" id="d-up24">-</div></div>
+        <div class="card"><div class="stat-label">7d Uptime</div><div class="stat-value" style="font-size:20px;" id="d-up7d">-</div></div>
+        <div class="card"><div class="stat-label">Latency</div><div class="stat-value" style="font-size:20px;" id="d-lat">-</div></div>
+        <div class="card"><div class="stat-label">Resolved IP</div><div class="stat-value" style="font-size:16px;" id="d-ip">-</div></div>
+      </div>
+      <div class="card" style="margin-bottom:14px;">
+        <h2>Website Response Time (ms)</h2>
+        <div class="chart-wrap" style="height:200px;"><canvas id="chart-web-latency"></canvas></div>
+      </div>
+      <div class="card" style="margin-bottom:14px;">
+        <h2 id="d-host-chart-title">Linked Host CPU &amp; Memory (%)</h2>
+        <div class="chart-wrap" style="height:200px;"><canvas id="chart-web-host"></canvas></div>
+      </div>
+      <div class="card">
+        <h2>Recent Checks</h2>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Checked (UTC)</th><th>Status</th><th>HTTP</th><th>Latency</th><th>TLS</th><th>IP</th><th>Error</th></tr></thead>
+            <tbody id="d-checks-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="dtab-tls" class="tab-panel">
+      <div class="card">
+        <h2>X.509 Certificate Details</h2>
+        <table>
+          <tbody id="d-tls-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="dtab-middleware" class="tab-panel">
+      <div class="card" style="margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div>
+            <h2 style="margin-bottom:4px;">Middleware Correlation</h2>
+            <div class="mono" style="color:var(--muted);" id="d-mw-headers">-</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;" id="d-mw-actions"></div>
+        </div>
+        <div id="d-mw-alert" style="margin-top:8px;"></div>
+        <div id="d-runtime-result" style="margin-top:10px;"></div>
+      </div>
+      <div class="card">
+        <h2>Matched Host SBOM Packages &amp; CVEs</h2>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Category</th><th>Package</th><th>Version</th><th>Type</th><th>Match</th><th>CVEs</th></tr></thead>
+            <tbody id="d-mw-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+</aside>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const IS_ADMIN = {{ 'true' if user.role == 'admin' else 'false' }};
+const CAN_CHECK = {{ 'true' if user.role in ('admin', 'operator') else 'false' }};
+const INITIAL_HOST_ID = {{ initial_host_id | tojson }};
+
+let websitesData = [];
+let detailSiteId = null;
+let detailRange = '24h';
+let detailCharts = {};
+let autoRefreshTimer = null;
+
+function parseUtc(iso) {
+  if (!iso) return null;
+  const s = String(iso);
+  return new Date(s.endsWith('Z') || s.includes('+') ? s : s + 'Z');
+}
+
+function fmtUtcDateTime(iso) {
+  if (!iso) return '-';
+  return String(iso).replace('T', ' ').slice(0, 19);
+}
+
+function fmtUtcDate(iso) {
+  if (!iso) return '-';
+  return String(iso).slice(0, 10);
+}
+
+function showBanner(html) {
+  document.getElementById('w-banner-msg').innerHTML = html;
+}
+
+async function loadWebsites() {
+  const res = await fetch('/api/v1/websites');
+  if (!res.ok) {
+    showBanner('<div class="alert alert-error">Failed to load websites list.</div>');
+    return;
+  }
+  const data = await res.json();
+  websitesData = data.items || [];
+  renderSummary(data.summary || {});
+  renderWebsites();
+  document.getElementById('w-last-refresh').textContent = 'Updated ' + new Date().toLocaleTimeString();
+}
+
+function renderSummary(s) {
+  document.getElementById('kpi-up').textContent = `${s.up || 0} / ${s.total || 0}`;
+  document.getElementById('kpi-up-sub').textContent =
+    `up:${s.up || 0}  degraded:${s.degraded || 0}  down:${s.down || 0}  paused:${s.paused || 0}`;
+
+  const tlsIssues = (s.tls_expiring || 0) + (s.tls_expired_or_invalid || 0);
+  const tlsEl = document.getElementById('kpi-tls');
+  tlsEl.textContent = tlsIssues === 0 ? 'All OK' : `${tlsIssues} Alert`;
+  tlsEl.style.color = (s.tls_expired_or_invalid || 0) > 0 ? '#f87171' : (s.tls_expiring || 0) > 0 ? '#fbbf24' : '#4ade80';
+  document.getElementById('kpi-tls-sub').textContent =
+    `expiring:${s.tls_expiring || 0}  expired/invalid:${s.tls_expired_or_invalid || 0}`;
+
+  const cves = s.middleware_crit_high_cves || 0;
+  const cveEl = document.getElementById('kpi-cve');
+  cveEl.textContent = String(cves);
+  cveEl.style.color = cves > 0 ? '#f87171' : '#4ade80';
+
+  document.getElementById('kpi-hosts').textContent = `${s.linked_hosts_online || 0} / ${s.linked_hosts_total || 0}`;
+  document.getElementById('kpi-hosts-sub').textContent =
+    s.avg_response_time_ms != null ? `avg latency: ${s.avg_response_time_ms} ms` : 'avg latency: -';
+}
+
+function statusSortRank(st) {
+  return ({down: 0, degraded: 1, pending: 2, up: 3, paused: 4}[st] ?? 9);
+}
+
+function tlsSortRank(tls) {
+  if (!tls) return 99999;
+  if (tls.status === 'expired' || tls.status === 'invalid') return -9999;
+  if (tls.days_remaining != null) return tls.days_remaining;
+  return 99999;
+}
+
+function renderWebsites() {
+  const q = (document.getElementById('f-q').value || '').trim().toLowerCase();
+  const stFilter = document.getElementById('f-status').value;
+  const tlsFilter = document.getElementById('f-tls').value;
+  const hostFilter = document.getElementById('f-host').value;
+  const vulnOnly = document.getElementById('f-vuln').checked;
+  const sortBy = document.getElementById('f-sort').value;
+
+  let rows = websitesData.filter(w => {
+    if (stFilter !== 'all' && w.status !== stFilter) return false;
+    const tstat = (w.tls && w.tls.status) || 'unknown';
+    if (tlsFilter === 'issues' && !['warning', 'critical', 'expired', 'invalid'].includes(tstat)) return false;
+    if (tlsFilter === 'ok' && tstat !== 'ok') return false;
+    if (tlsFilter === 'none' && tstat !== 'none') return false;
+    if (hostFilter === 'unlinked' && w.host_id) return false;
+    if (hostFilter !== 'all' && hostFilter !== 'unlinked' && w.host_id !== hostFilter) return false;
+    const vc = (w.middleware && w.middleware.vuln_counts) || {};
+    if (vulnOnly && (vc.total || 0) === 0) return false;
+    if (q) {
+      const mwNames = ((w.middleware && w.middleware.top_components) || []).map(c => `${c.name} ${c.version}`).join(' ');
+      const hay = [
+        w.name, w.url, w.last_server_header, w.last_powered_by,
+        w.host ? `${w.host.name} ${w.host.hostname}` : '',
+        w.tls ? `${w.tls.issuer} ${w.tls.subject_cn}` : '',
+        (w.tags || []).join(' '),
+        mwNames
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  rows.sort((a, b) => {
+    if (sortBy === 'tls_expiry') {
+      return tlsSortRank(a.tls) - tlsSortRank(b.tls) || a.name.localeCompare(b.name);
+    }
+    if (sortBy === 'latency') {
+      return (b.last_response_time_ms ?? -1) - (a.last_response_time_ms ?? -1);
+    }
+    if (sortBy === 'cves') {
+      const ac = (a.middleware && a.middleware.vuln_counts && a.middleware.vuln_counts.total) || 0;
+      const bc = (b.middleware && b.middleware.vuln_counts && b.middleware.vuln_counts.total) || 0;
+      return bc - ac || a.name.localeCompare(b.name);
+    }
+    if (sortBy === 'name') {
+      return a.name.localeCompare(b.name);
+    }
+    // issues first
+    const sr = statusSortRank(a.status) - statusSortRank(b.status);
+    if (sr !== 0) return sr;
+    const tr = tlsSortRank(a.tls) - tlsSortRank(b.tls);
+    if (tr !== 0 && (tr < 0 || tlsSortRank(a.tls) <= 30 || tlsSortRank(b.tls) <= 30)) return tr;
+    return a.name.localeCompare(b.name);
+  });
+
+  document.getElementById('w-count').textContent = `${rows.length} / ${websitesData.length} websites displayed`;
+
+  if (rows.length === 0) {
+    document.getElementById('w-tbody').innerHTML =
+      '<tr><td colspan="6" style="color:var(--muted);">該当するウェブサイトがありません。右上の <strong>+ Add Website</strong> から監視対象を追加してください。</td></tr>';
+    return;
+  }
+
+  document.getElementById('w-tbody').innerHTML = rows.map(w => {
+    const tagsHtml = (w.tags || []).map(t => `<span class="badge badge-unknown" style="text-transform:none;">${escHtml(t)}</span>`).join(' ');
+    const errHtml = w.last_error ? `<div style="color:#fca5a5; font-size:11px; max-width:260px; margin-top:2px;">${escHtml(w.last_error)}</div>` : '';
+
+    // Availability cell
+    const httpTxt = w.last_http_status != null ? `HTTP ${w.last_http_status}` : '-';
+    const latTxt = w.last_response_time_ms != null ? `${w.last_response_time_ms} ms` : '-';
+    const upTxt = w.uptime_24h_percent != null ? `${w.uptime_24h_percent}% (24h, ${w.checks_24h_count})` : 'no 24h data';
+
+    // TLS cell
+    const tls = w.tls || {status: 'unknown'};
+    let tlsBadgeTxt = (tls.status || 'unknown').toUpperCase();
+    if (tls.status === 'none') tlsBadgeTxt = 'HTTP';
+    else if (tls.status === 'expired') tlsBadgeTxt = tls.days_remaining != null ? `EXPIRED (${tls.days_remaining}d)` : 'EXPIRED';
+    else if (tls.days_remaining != null && ['ok', 'warning', 'critical'].includes(tls.status)) {
+      tlsBadgeTxt = `${tls.days_remaining}d`;
+    }
+    const tlsSub = tls.status === 'none'
+      ? '<span style="color:var(--muted);">No TLS (HTTP)</span>'
+      : `<div class="mono" style="color:var(--muted); font-size:11px;">${tls.not_after ? 'Exp: ' + fmtUtcDate(tls.not_after) : ''} ${tls.protocol ? '&middot; ' + escHtml(tls.protocol) : ''}</div>`
+        + (tls.issuer ? `<div style="color:var(--muted); font-size:11px; max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(tls.issuer)}">${escHtml(tls.issuer)}</div>` : '')
+        + (tls.error ? `<div style="color:#fca5a5; font-size:11px; max-width:210px;">${escHtml(tls.error)}</div>` : '');
+
+    // Host & metrics cell
+    let hostHtml = '<span style="color:var(--muted);">Unlinked</span>';
+    if (w.host) {
+      const h = w.host;
+      const cpu = h.cpu_percent != null ? `${h.cpu_percent}%` : '-';
+      const mem = h.mem_percent != null ? `${h.mem_percent}%` : '-';
+      const load = h.load1 != null ? h.load1 : '-';
+      hostHtml = `
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <a href="/hosts/${escHtml(h.id)}"><strong>${escHtml(h.name)}</strong></a>
+          <span class="badge badge-${escHtml(h.status)}">${escHtml(h.status)}</span>
+        </div>
+        <div class="mono" style="color:var(--muted); font-size:11px; margin-top:2px;">
+          CPU ${cpu} &middot; Mem ${mem} &middot; Load ${load}
+        </div>`;
+    }
+
+    // Middleware SBOM cell
+    const mw = w.middleware || {};
+    const hdrLine = [mw.detected_server, mw.detected_powered_by].filter(Boolean).join(' / ');
+    const pills = (mw.top_components || []).map(p => {
+      const cls = p.header_version_mismatch ? 'mw-pill mw-pill-warn' : (p.vuln_count > 0 ? 'mw-pill mw-pill-vuln' : 'mw-pill');
+      const warnIcon = p.header_version_mismatch ? ' !' : '';
+      return `<span class="${cls}" title="${escHtml(p.category)} (${escHtml(p.matched_by)})${p.header_version_mismatch ? ' - Server header differs from host SBOM' : ''}">${escHtml(p.name)} ${escHtml(p.version)}${warnIcon}</span>`;
+    }).join('');
+    const vc = mw.vuln_counts || {};
+    let cveBadges = '';
+    if (w.host) {
+      const parts = [];
+      if ((vc.CRITICAL || 0) > 0) parts.push(`<span class="badge badge-critical">${vc.CRITICAL} CRIT</span>`);
+      if ((vc.HIGH || 0) > 0) parts.push(`<span class="badge badge-high">${vc.HIGH} HIGH</span>`);
+      if ((vc.MEDIUM || 0) > 0) parts.push(`<span class="badge badge-medium">${vc.MEDIUM} MED</span>`);
+      if ((vc.LOW || 0) > 0) parts.push(`<span class="badge badge-low">${vc.LOW} LOW</span>`);
+      cveBadges = parts.length ? parts.join(' ') : '<span class="badge badge-up">0 CVEs</span>';
+      if ((mw.total_matched || 0) > 6) {
+        cveBadges += ` <span class="mono" style="color:var(--muted); font-size:11px;">+${mw.total_matched - 6} more</span>`;
+      }
+    }
+    const mwHtml = `
+      ${hdrLine ? `<div class="mono" style="font-size:11px; color:var(--accent); margin-bottom:2px;">Hdr: ${escHtml(hdrLine)}</div>` : ''}
+      <div>${pills || `<span style="color:var(--muted); font-size:12px;">${w.host ? 'No middleware SBOM matched' : 'Link host for SBOM'}</span>`}</div>
+      ${cveBadges ? `<div style="margin-top:4px;">${cveBadges}</div>` : ''}`;
+
+    const actions = `
+      <div style="display:flex; gap:5px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="openDetailDrawer('${escHtml(w.id)}')">Detail</button>
+        ${CAN_CHECK ? `<button type="button" class="btn btn-sm" onclick="checkSingleWebsite('${escHtml(w.id)}', this)">Check</button>` : ''}
+        ${IS_ADMIN ? `<button type="button" class="btn btn-sm" onclick="openEditForm('${escHtml(w.id)}')">Edit</button>
+                      <button type="button" class="btn btn-sm btn-danger" onclick="deleteWebsite('${escHtml(w.id)}', '${escHtml(w.name)}')">Delete</button>` : ''}
+      </div>`;
+
+    const basicBadge = w.basic_auth_configured
+      ? ` <span class="badge badge-unknown" style="text-transform:none;" title="HTTP Basic Auth user: ${escHtml(w.basic_auth_username || '')}">Basic Auth</span>`
+      : '';
+
+    return `<tr>
+      <td>
+        <div><a href="#" onclick="openDetailDrawer('${escHtml(w.id)}'); return false;"><strong>${escHtml(w.name)}</strong></a>${basicBadge}</div>
+        <div class="mono" style="font-size:11px;"><a href="${escHtml(w.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--muted);">${escHtml(w.url)}</a></div>
+        ${tagsHtml ? `<div style="margin-top:3px;">${tagsHtml}</div>` : ''}
+        ${errHtml}
+      </td>
+      <td>
+        <div><span class="badge badge-${escHtml(w.status)}">${escHtml(w.status)}</span> <span class="mono">${escHtml(httpTxt)}</span> <span class="mono" style="color:var(--muted);">${escHtml(latTxt)}</span></div>
+        <div class="mono" style="color:var(--muted); font-size:11px; margin-top:2px;">${escHtml(upTxt)}</div>
+        <div class="mono" style="color:var(--muted); font-size:11px;">${w.last_checked_at ? fmtUtcDateTime(w.last_checked_at) + ' UTC' : 'never checked'}</div>
+      </td>
+      <td>
+        <div><span class="badge badge-tls-${escHtml(tls.status || 'unknown')}">${escHtml(tlsBadgeTxt)}</span></div>
+        ${tlsSub}
+      </td>
+      <td>${hostHtml}</td>
+      <td>${mwHtml}</td>
+      <td>${actions}</td>
+    </tr>`;
+  }).join('');
+}
+
+/* ---------- CREATE / EDIT FORM ---------- */
+function openCreateForm() {
+  if (!IS_ADMIN) return;
+  document.getElementById('w-form-title').textContent = 'Register Website';
+  document.getElementById('w-submit-btn').textContent = 'Save & Check';
+  document.getElementById('w-form-msg').innerHTML = '';
+  document.getElementById('w-edit-id').value = '';
+  document.getElementById('website-form').reset();
+  document.getElementById('w-url').value = 'https://';
+  document.getElementById('w-status').value = '200-399';
+  document.getElementById('w-interval').value = '{{ settings.website_default_interval_sec }}';
+  document.getElementById('w-timeout').value = '{{ settings.website_default_timeout_sec }}';
+  document.getElementById('w-tls-warn').value = '{{ settings.website_tls_warn_days }}';
+  document.getElementById('w-tls-crit').value = '{{ settings.website_tls_critical_days }}';
+  document.getElementById('w-follow-redirects').checked = true;
+  document.getElementById('w-tls-verify').checked = true;
+  document.getElementById('w-enabled').checked = true;
+  document.getElementById('w-basic-user').value = '';
+  document.getElementById('w-basic-user').disabled = false;
+  document.getElementById('w-basic-pass').value = '';
+  document.getElementById('w-basic-pass').disabled = false;
+  document.getElementById('w-basic-pass').placeholder = 'password';
+  document.getElementById('w-clear-basic-auth').checked = false;
+  document.getElementById('w-clear-basic-wrap').style.display = 'none';
+  document.getElementById('w-adv-details').open = false;
+  if (INITIAL_HOST_ID) document.getElementById('w-host').value = INITIAL_HOST_ID;
+  const panel = document.getElementById('website-form-panel');
+  panel.style.display = 'block';
+  panel.scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+
+function toggleClearBasicAuth() {
+  const clear = document.getElementById('w-clear-basic-auth').checked;
+  document.getElementById('w-basic-user').disabled = clear;
+  document.getElementById('w-basic-pass').disabled = clear;
+}
+
+function openEditForm(id) {
+  if (!IS_ADMIN) return;
+  const w = websitesData.find(x => x.id === id);
+  if (!w) return;
+  document.getElementById('w-form-title').textContent = `Edit Website: ${w.name}`;
+  document.getElementById('w-submit-btn').textContent = 'Save Changes';
+  document.getElementById('w-form-msg').innerHTML = '';
+  document.getElementById('w-edit-id').value = w.id;
+  document.getElementById('w-name').value = w.name;
+  document.getElementById('w-url').value = w.url;
+  document.getElementById('w-host').value = w.host_id || '';
+  document.getElementById('w-method').value = w.method || 'GET';
+  document.getElementById('w-status').value = w.expected_status || '200-399';
+  document.getElementById('w-interval').value = w.check_interval_sec;
+  document.getElementById('w-tags').value = (w.tags || []).join(', ');
+  document.getElementById('w-keyword').value = w.expected_keyword || '';
+  document.getElementById('w-timeout').value = w.timeout_sec;
+  document.getElementById('w-tls-warn').value = w.tls_warn_days;
+  document.getElementById('w-tls-crit').value = w.tls_critical_days;
+  document.getElementById('w-mw-patterns').value = (w.middleware_patterns || []).join(', ');
+  document.getElementById('w-notes').value = w.notes || '';
+  document.getElementById('w-follow-redirects').checked = !!w.follow_redirects;
+  document.getElementById('w-tls-verify').checked = !!w.tls_verify;
+  document.getElementById('w-enabled').checked = !!w.is_enabled;
+  document.getElementById('w-basic-user').value = w.basic_auth_username || '';
+  document.getElementById('w-basic-user').disabled = false;
+  document.getElementById('w-basic-pass').value = '';
+  document.getElementById('w-basic-pass').disabled = false;
+  document.getElementById('w-basic-pass').placeholder = w.basic_auth_has_password ? '空欄なら既存パスワードを維持' : 'password';
+  document.getElementById('w-clear-basic-auth').checked = false;
+  document.getElementById('w-clear-basic-wrap').style.display = w.basic_auth_configured ? 'flex' : 'none';
+  document.getElementById('w-adv-details').open = !!w.basic_auth_configured;
+  const panel = document.getElementById('website-form-panel');
+  panel.style.display = 'block';
+  panel.scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+
+function closeWebsiteForm() {
+  document.getElementById('website-form-panel').style.display = 'none';
+}
+
+async function suggestHost() {
+  const url = document.getElementById('w-url').value.trim();
+  const msg = document.getElementById('w-form-msg');
+  if (!url || url === 'https://' || url === 'http://') {
+    msg.innerHTML = '<div class="alert alert-error">先に Target URL を入力してください。</div>';
+    return;
+  }
+  const res = await fetch('/api/v1/websites/suggest-host?url=' + encodeURIComponent(url));
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({detail: 'Auto-detect failed'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Failed')}</div>`;
+    return;
+  }
+  const d = await res.json();
+  if (d.suggested_host_id) {
+    document.getElementById('w-host').value = d.suggested_host_id;
+    msg.innerHTML = `<div class="alert alert-ok">Host <strong>${escHtml(d.suggested_host_name)}</strong> を自動選択しました (${escHtml(d.reason)}; IP: ${escHtml((d.resolved_ips || []).join(', '))})</div>`;
+  } else {
+    msg.innerHTML = `<div class="alert">一致する管理ホストが見つかりませんでした (Resolved IP: ${escHtml((d.resolved_ips || []).join(', ') || 'none')})。手動で選択してください。</div>`;
+  }
+}
+
+async function submitWebsiteForm(ev) {
+  ev.preventDefault();
+  const editId = document.getElementById('w-edit-id').value;
+  const payload = {
+    name: document.getElementById('w-name').value.trim(),
+    url: document.getElementById('w-url').value.trim(),
+    host_id: document.getElementById('w-host').value || null,
+    method: document.getElementById('w-method').value,
+    expected_status: document.getElementById('w-status').value.trim() || '200-399',
+    expected_keyword: document.getElementById('w-keyword').value.trim(),
+    check_interval_sec: parseInt(document.getElementById('w-interval').value || '60', 10),
+    timeout_sec: parseInt(document.getElementById('w-timeout').value || '10', 10),
+    tls_warn_days: parseInt(document.getElementById('w-tls-warn').value || '30', 10),
+    tls_critical_days: parseInt(document.getElementById('w-tls-crit').value || '14', 10),
+    follow_redirects: document.getElementById('w-follow-redirects').checked,
+    tls_verify: document.getElementById('w-tls-verify').checked,
+    is_enabled: document.getElementById('w-enabled').checked,
+    middleware_patterns: document.getElementById('w-mw-patterns').value.split(',').map(s => s.trim()).filter(Boolean),
+    tags: document.getElementById('w-tags').value.split(',').map(s => s.trim()).filter(Boolean),
+    notes: document.getElementById('w-notes').value.trim()
+  };
+
+  const clearBasic = editId && document.getElementById('w-clear-basic-auth').checked;
+  const basicUser = document.getElementById('w-basic-user').value.trim();
+  const basicPass = document.getElementById('w-basic-pass').value;
+  if (clearBasic) {
+    payload.clear_basic_auth = true;
+  } else if (editId) {
+    payload.basic_auth_username = basicUser;
+    if (basicPass) payload.basic_auth_password = basicPass;
+  } else {
+    payload.basic_auth_username = basicUser;
+    payload.basic_auth_password = basicPass;
+  }
+
+  const btn = document.getElementById('w-submit-btn');
+  btn.disabled = true;
+  const msg = document.getElementById('w-form-msg');
+  msg.innerHTML = '<div class="alert">Saving and probing website...</div>';
+
+  const res = await fetch(editId ? `/api/v1/websites/${editId}` : '/api/v1/websites', {
+    method: editId ? 'PATCH' : 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  btn.disabled = false;
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({detail: 'Save failed'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+    return false;
+  }
+
+  closeWebsiteForm();
+  showBanner(`<div class="alert alert-ok">Website <strong>${escHtml(payload.name)}</strong> saved.</div>`);
+  await loadWebsites();
+  return false;
+}
+
+async function checkSingleWebsite(id, btn) {
+  if (btn) btn.disabled = true;
+  const res = await fetch(`/api/v1/websites/${id}/check`, {method: 'POST'});
+  if (btn) btn.disabled = false;
+  if (!res.ok) {
+    showBanner('<div class="alert alert-error">Check failed.</div>');
+    return;
+  }
+  await loadWebsites();
+  if (detailSiteId === id) {
+    await loadWebsiteDetail(id, detailRange);
+  }
+}
+
+async function checkAllWebsites() {
+  const btn = document.getElementById('btn-check-all');
+  if (btn) btn.disabled = true;
+  showBanner('<div class="alert">Checking all enabled websites...</div>');
+  const res = await fetch('/api/v1/websites/check-all', {method: 'POST'});
+  if (btn) btn.disabled = false;
+  if (res.ok) {
+    const d = await res.json();
+    showBanner(`<div class="alert alert-ok">Checked ${d.checked} websites (UP: ${d.summary.up}, Degraded: ${d.summary.degraded}, Down: ${d.summary.down}).</div>`);
+    await loadWebsites();
+  } else {
+    showBanner('<div class="alert alert-error">Bulk check failed.</div>');
+  }
+}
+
+async function deleteWebsite(id, name) {
+  if (!confirm(`Delete website "${name}" and its check history?`)) return;
+  const res = await fetch(`/api/v1/websites/${id}`, {method: 'DELETE'});
+  if (res.ok) {
+    if (detailSiteId === id) closeDetailDrawer();
+    await loadWebsites();
+  }
+}
+
+/* ---------- DETAIL DRAWER ---------- */
+function openDetailDrawer(id) {
+  detailSiteId = id;
+  document.getElementById('website-backdrop').classList.add('open');
+  document.getElementById('website-drawer').classList.add('open');
+  document.getElementById('d-runtime-result').innerHTML = '';
+  switchDetailTab('overview');
+  loadWebsiteDetail(id, detailRange);
+}
+
+function closeDetailDrawer() {
+  document.getElementById('website-backdrop').classList.remove('open');
+  document.getElementById('website-drawer').classList.remove('open');
+  detailSiteId = null;
+}
+
+function switchDetailTab(tab) {
+  document.querySelectorAll('[data-dtab]').forEach(b => b.classList.toggle('active', b.dataset.dtab === tab));
+  ['overview', 'tls', 'middleware'].forEach(t => {
+    document.getElementById('dtab-' + t).classList.toggle('active', t === tab);
+  });
+}
+
+function reloadDetailRange(range) {
+  detailRange = range;
+  if (detailSiteId) loadWebsiteDetail(detailSiteId, range);
+}
+
+async function checkCurrentDetailSite() {
+  if (!detailSiteId) return;
+  await checkSingleWebsite(detailSiteId, document.getElementById('d-check-btn'));
+}
+
+function makeDetailChart(canvasId, datasets) {
+  if (detailCharts[canvasId]) detailCharts[canvasId].destroy();
+  const ctx = document.getElementById(canvasId).getContext('2d');
+  detailCharts[canvasId] = new Chart(ctx, {
+    type: 'line',
+    data: { labels: [], datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      scales: {
+        x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: 'rgba(148,163,184,0.1)' } },
+        y: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.1)' } }
+      },
+      plugins: { legend: { labels: { color: '#cbd5e1' } } }
+    }
+  });
+  return detailCharts[canvasId];
+}
+
+async function loadWebsiteDetail(id, range) {
+  const res = await fetch(`/api/v1/websites/${id}/detail?range=${encodeURIComponent(range)}`);
+  if (!res.ok) return;
+  const d = await res.json();
+  const w = d.website;
+
+  document.getElementById('d-title').textContent = w.name;
+  const badge = document.getElementById('d-status-badge');
+  badge.textContent = w.status;
+  badge.className = 'badge badge-' + w.status;
+  document.getElementById('d-url').textContent = w.url;
+  document.getElementById('d-range-label').textContent = `Range: ${d.range}`;
+
+  document.getElementById('d-up24').textContent = w.uptime_24h_percent != null ? `${w.uptime_24h_percent}%` : '-';
+  document.getElementById('d-up7d').textContent = d.uptime_7d_percent != null ? `${d.uptime_7d_percent}%` : '-';
+  document.getElementById('d-lat').textContent = w.last_response_time_ms != null ? `${w.last_response_time_ms} ms` : '-';
+  document.getElementById('d-ip').textContent = w.last_resolved_ip || '-';
+
+  // Chart 1: Website Response Time
+  const cWeb = makeDetailChart('chart-web-latency', [
+    {
+      label: 'Response Time (ms)',
+      data: (d.check_series || []).map(p => p.response_time_ms ?? 0),
+      borderColor: '#38bdf8',
+      tension: 0.2,
+      pointRadius: 1
+    }
+  ]);
+  cWeb.data.labels = (d.check_series || []).map(p => parseUtc(p.checked_at).toLocaleTimeString());
+  cWeb.update();
+
+  // Chart 2: Host CPU & Mem
+  const hostTitle = w.host ? `Linked Host: ${w.host.name} — CPU & Memory (%)` : 'Linked Host CPU & Memory (%) (No host linked)';
+  document.getElementById('d-host-chart-title').textContent = hostTitle;
+  const cHost = makeDetailChart('chart-web-host', [
+    {
+      label: 'CPU %',
+      data: (d.host_metric_series || []).map(p => p.cpu_percent),
+      borderColor: '#22c55e',
+      tension: 0.2,
+      pointRadius: 0
+    },
+    {
+      label: 'Mem %',
+      data: (d.host_metric_series || []).map(p => p.mem_percent),
+      borderColor: '#f59e0b',
+      tension: 0.2,
+      pointRadius: 0
+    }
+  ]);
+  cHost.data.labels = (d.host_metric_series || []).map(p => parseUtc(p.collected_at).toLocaleTimeString());
+  cHost.update();
+
+  // Recent checks table
+  document.getElementById('d-checks-tbody').innerHTML = (d.recent_checks || []).map(c => `<tr>
+    <td class="mono" style="color:var(--muted);">${fmtUtcDateTime(c.checked_at)}</td>
+    <td><span class="badge badge-${escHtml(c.status)}">${escHtml(c.status)}</span></td>
+    <td class="mono">${c.http_status ?? '-'}</td>
+    <td class="mono">${c.response_time_ms != null ? c.response_time_ms + ' ms' : '-'}</td>
+    <td class="mono">${escHtml(c.tls_status)}${c.tls_days_remaining != null ? ` (${c.tls_days_remaining}d)` : ''}</td>
+    <td class="mono">${escHtml(c.resolved_ip || '-')}</td>
+    <td class="mono" style="color:#fca5a5;">${escHtml(c.error_message || '')}</td>
+  </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted);">No check history yet.</td></tr>';
+
+  // TLS tab
+  const tls = w.tls || {};
+  const tlsRows = [
+    ['Status', `<span class="badge badge-tls-${escHtml(tls.status || 'unknown')}">${escHtml(tls.status || 'unknown')}</span>`],
+    ['Chain & Hostname Verified', tls.verified === true ? 'true' : (tls.verified === false ? 'false' : 'disabled / n/a')],
+    ['Days Remaining', tls.days_remaining != null ? String(tls.days_remaining) + ' days' : '-'],
+    ['Valid From (UTC)', fmtUtcDateTime(tls.not_before)],
+    ['Valid Until (UTC)', fmtUtcDateTime(tls.not_after)],
+    ['Subject CN', escHtml(tls.subject_cn || '-')],
+    ['Issuer', escHtml(tls.issuer || '-')],
+    ['SANs', escHtml((tls.sans || []).join(', ') || '-')],
+    ['Protocol / Cipher', escHtml([tls.protocol, tls.cipher].filter(Boolean).join(' / ') || '-')],
+    ['Serial (hex)', escHtml(tls.serial || '-')],
+    ['SHA-256 Fingerprint', escHtml(tls.fingerprint_sha256 || '-')],
+    ['TLS Error', tls.error ? `<span style="color:#fca5a5;">${escHtml(tls.error)}</span>` : '-']
+  ];
+  document.getElementById('d-tls-tbody').innerHTML = tlsRows.map(([k, v]) =>
+    `<tr><th style="width:190px;">${escHtml(k)}</th><td class="mono" style="word-break:break-all;">${v}</td></tr>`
+  ).join('');
+
+  // Middleware tab
+  const mw = w.middleware || {};
+  document.getElementById('d-mw-headers').textContent =
+    `HTTP Server: ${mw.detected_server || '-'}  |  X-Powered-By: ${mw.detected_powered_by || '-'}  |  SBOM Collected: ${fmtUtcDateTime(mw.sbom_collected_at)}`;
+
+  const mwActions = [];
+  if (w.host) {
+    mwActions.push(`<button type="button" class="btn btn-sm" onclick="inspectHostRuntime('${escHtml(w.id)}')">Inspect Host LISTEN Ports</button>`);
+    if (CAN_CHECK) {
+      mwActions.push(`<button type="button" class="btn btn-sm" onclick="collectLinkedHostSbom('${escHtml(w.host.id)}', '${escHtml(w.id)}')">Collect Host SBOM Now</button>`);
+    }
+    mwActions.push(`<a class="btn btn-sm" href="/hosts/${escHtml(w.host.id)}#sbom">Open Full Host SBOM</a>`);
+  }
+  document.getElementById('d-mw-actions').innerHTML = mwActions.join('');
+
+  const comps = d.middleware_components || [];
+  const hasMismatch = comps.some(c => c.header_version_mismatch);
+  document.getElementById('d-mw-alert').innerHTML = hasMismatch
+    ? '<div class="alert" style="border-color:var(--warn); color:#fde68a; margin-bottom:0;">HTTP Server ヘッダのバージョン表記とホスト SBOM パッケージに差異があります（コンテナ内稼働やアップデート後のプロセス未再起動の可能性があります）。</div>'
+    : '';
+
+  document.getElementById('d-mw-tbody').innerHTML = comps.map(c => {
+    const vhtml = (c.vulnerabilities || []).map(v =>
+      `<span class="badge badge-${(v.severity || 'unknown').toLowerCase()}" title="${escHtml(v.summary)}">${escHtml(v.id)} (${escHtml(v.severity)})${v.fixed_version ? ' fix:' + escHtml(v.fixed_version) : ''}</span>`
+    ).join(' ');
+    const mismatchBadge = c.header_version_mismatch ? ' <span class="badge badge-degraded">header mismatch</span>' : '';
+    return `<tr>
+      <td class="mono">${escHtml(c.category)}</td>
+      <td><strong>${escHtml(c.name)}</strong>${mismatchBadge}<div class="mono" style="color:var(--muted); font-size:11px;">${escHtml(c.location || c.purl)}</div></td>
+      <td class="mono">${escHtml(c.version)}</td>
+      <td class="mono">${escHtml(c.pkg_type)}</td>
+      <td class="mono">${escHtml(c.matched_by)}</td>
+      <td>${vhtml || '<span style="color:var(--muted);">-</span>'}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="6" style="color:var(--muted);">${w.host ? '該当するミドルウェアパッケージが見つかりませんでした。' : 'ホストが紐付けられていません。'}</td></tr>`;
+}
+
+async function inspectHostRuntime(siteId) {
+  const el = document.getElementById('d-runtime-result');
+  el.innerHTML = '<div class="alert">Querying linked host agent /api/v1/network...</div>';
+  const res = await fetch(`/api/v1/websites/${siteId}/runtime`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({detail: 'Failed to query agent'}));
+    el.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+    return;
+  }
+  const d = await res.json();
+  const rows = (d.web_listening || []).map(s => `<tr>
+    <td class="mono">${escHtml(s.proto)}</td>
+    <td class="mono">${escHtml(s.local_ip)}:${s.local_port}</td>
+    <td class="mono">${s.pid || '-'}</td>
+    <td class="mono"><strong>${escHtml(s.process || '-')}</strong></td>
+    <td class="mono">${escHtml(s.user || '-')}</td>
+  </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted);">No matching web listening sockets found.</td></tr>';
+  el.innerHTML = `
+    <div style="font-size:12px; color:var(--muted); margin-bottom:4px;">
+      Host <strong>${escHtml(d.host_name)}</strong> Web/Target LISTEN Sockets (target port ${d.target_port}, total sockets: ${d.total_listening_count})
+    </div>
+    <table><thead><tr><th>Proto</th><th>Bind</th><th>PID</th><th>Process</th><th>User</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function collectLinkedHostSbom(hostId, siteId) {
+  const el = document.getElementById('d-runtime-result');
+  el.innerHTML = '<div class="alert">Collecting SBOM from host agent...</div>';
+  const res = await fetch(`/api/v1/hosts/${hostId}/sbom/collect`, {method: 'POST'});
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({detail: 'SBOM collect failed'}));
+    el.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+    return;
+  }
+  const d = await res.json();
+  el.innerHTML = `<div class="alert alert-ok">Host SBOM updated (snapshot #${d.snapshot_id}, ${d.component_count} components).</div>`;
+  await loadWebsites();
+  if (detailSiteId === siteId) await loadWebsiteDetail(siteId, detailRange);
+}
+
+loadWebsites();
+autoRefreshTimer = setInterval(() => {
+  const formOpen = document.getElementById('website-form-panel') && document.getElementById('website-form-panel').style.display !== 'none';
+  if (document.visibilityState === 'visible' && !formOpen) {
+    loadWebsites();
+  }
+}, 30000);
+</script>
+{% endblock %}

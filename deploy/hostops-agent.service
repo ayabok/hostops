@@ -1,0 +1,19 @@
+[Unit]
+Description=HostOps System & SBOM Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hostops-agent --config /etc/hostops-agent/config.yaml
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+OOMScoreAdjust=-500
+NotifyAccess=main
+WatchdogSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,40 @@
+{% extends "sp/base.html" %}
+{% block title %}Menu - HostOps Mobile{% endblock %}
+{% block header_title %}Menu{% endblock %}
+{% block pc_url %}/{% endblock %}
+
+{% block content %}
+<div class="sp-card">
+  <div class="sp-row-between">
+    <div>
+      <div class="sp-kpi-label">Signed In As</div>
+      <div style="font-size:18px; font-weight:700; color:#f8fafc; margin-top:2px;">{{ user.username }}</div>
+    </div>
+    <span class="sp-badge sp-badge-low">{{ user.role }}</span>
+  </div>
+</div>
+
+<div class="sp-section-title"><span>Mobile Views</span></div>
+<div class="sp-card" style="padding:4px 14px;">
+  <a href="/sp" class="sp-list-link"><span>Dashboard</span><span class="sp-muted">&rarr;</span></a>
+  <a href="/sp/hosts" class="sp-list-link"><span>Hosts</span><span class="sp-muted">&rarr;</span></a>
+</div>
+
+<div class="sp-section-title"><span>PC Web Pages</span></div>
+<div class="sp-card" style="padding:4px 14px;">
+  <a href="/" class="sp-list-link"><span>PC Dashboard</span><span class="sp-muted">&rarr;</span></a>
+  <a href="/hosts" class="sp-list-link"><span>Manage Hosts</span><span class="sp-muted">&rarr;</span></a>
+  <a href="/websites" class="sp-list-link"><span>Websites Monitor</span><span class="sp-muted">&rarr;</span></a>
+  <a href="/sbom" class="sp-list-link"><span>Global SBOM Search</span><span class="sp-muted">&rarr;</span></a>
+  <a href="/audit" class="sp-list-link"><span>Audit Logs</span><span class="sp-muted">&rarr;</span></a>
+  {% if user.role == 'admin' %}
+  <a href="/console" class="sp-list-link"><span>SSH Console</span><span class="sp-muted">&rarr;</span></a>
+  <a href="/users" class="sp-list-link"><span>Users</span><span class="sp-muted">&rarr;</span></a>
+  {% endif %}
+  <a href="/settings" class="sp-list-link"><span>Settings &amp; Passkeys</span><span class="sp-muted">&rarr;</span></a>
+</div>
+
+<form method="post" action="/logout" style="margin-top:14px;">
+  <button type="submit" class="sp-btn sp-btn-danger" style="width:100%;">Logout</button>
+</form>
+{% endblock %}

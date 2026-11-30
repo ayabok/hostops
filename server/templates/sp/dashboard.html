@@ -1,0 +1,283 @@
+{% extends "sp/base.html" %}
+{% block title %}Mobile Dashboard - HostOps{% endblock %}
+{% block header_title %}Dashboard{% endblock %}
+{% block pc_url %}/{% endblock %}
+
+{% block content %}
+<div class="sp-row-between sp-muted" style="margin-bottom:8px;">
+  <span id="sp-dash-updated" class="mono" style="font-size:11px;">Loading...</span>
+  <button type="button" id="sp-dash-refresh-btn" class="sp-btn sp-btn-sm" onclick="loadSpDashboard({manual: true})">Refresh</button>
+</div>
+
+<div class="sp-kpi-grid">
+  <a href="/sp/hosts" class="sp-kpi-card" style="color:inherit;">
+    <div class="sp-kpi-label">Managed Hosts</div>
+    <div class="sp-kpi-value" id="sp-kpi-hosts">-</div>
+    <div class="sp-kpi-sub">online</div>
+  </a>
+  <div class="sp-kpi-card">
+    <div class="sp-kpi-label">Crit / High CVEs</div>
+    <div class="sp-kpi-value" id="sp-kpi-cves">-</div>
+    <div class="sp-kpi-sub" id="sp-kpi-cves-sub">Loading...</div>
+  </div>
+  <div class="sp-kpi-card">
+    <div class="sp-kpi-label">Websites UP</div>
+    <div class="sp-kpi-value" id="sp-kpi-web">-</div>
+    <div class="sp-kpi-sub" id="sp-kpi-web-sub">Loading...</div>
+  </div>
+  <div class="sp-kpi-card">
+    <div class="sp-kpi-label">SBOM Packages</div>
+    <div class="sp-kpi-value" id="sp-kpi-sbom">-</div>
+    <div class="sp-kpi-sub">tracked components</div>
+  </div>
+</div>
+
+<div id="sp-dash-alerts" style="display:none;"></div>
+
+<div class="sp-card">
+  <div class="sp-row-between">
+    <div>
+      <div class="sp-kpi-label">Website Monitoring</div>
+      <div style="font-size:16px; font-weight:700; margin-top:2px;" id="sp-web-card-val">-</div>
+    </div>
+    <div class="sp-row-wrap" id="sp-web-card-badges">
+      <a href="/websites" class="sp-btn sp-btn-sm">PC View</a>
+    </div>
+  </div>
+</div>
+
+<div class="sp-section-title">
+  <span id="sp-dash-hosts-title">Hosts</span>
+  <a href="/sp/hosts" style="font-size:12px; text-transform:none;">All Hosts &rarr;</a>
+</div>
+
+<div id="sp-dash-hosts-list">
+  <div class="sp-card sp-muted">読み込み中...</div>
+</div>
+
+<div class="sp-section-title">
+  <span>Recent Audit Events</span>
+  <a href="/audit" style="font-size:12px; text-transform:none;">PC View &rarr;</a>
+</div>
+<div class="sp-card" id="sp-dash-audits">
+  <div class="sp-muted">Loading audit events...</div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const SP_DASH_REFRESH_MS = 15000;
+let _spDashGen = 0;
+let _spDashTimer = null;
+let _spDashLoaded = false;
+
+function renderSpDashboard(data) {
+  const h = data.hosts || {};
+  const cves = data.cves || {};
+  const sbom = data.sbom || {};
+  const w = data.websites || {};
+  const sbomLoaded = !!data.sbom_cve_loaded;
+
+  const updEl = document.getElementById('sp-dash-updated');
+  if (updEl) updEl.textContent = 'Updated ' + new Date().toLocaleTimeString() + (sbomLoaded ? '' : ' (loading SBOM/CVE...)');
+
+  document.getElementById('sp-kpi-hosts').textContent = `${h.online ?? 0} / ${h.total ?? 0}`;
+
+  const cveVal = document.getElementById('sp-kpi-cves');
+  const cveSub = document.getElementById('sp-kpi-cves-sub');
+  if (sbomLoaded) {
+    cveVal.textContent = String(cves.crit_high ?? 0);
+    cveVal.style.color = cves.crit_high > 0 ? '#f87171' : '#4ade80';
+    cveSub.textContent = `Med/Low: ${(cves.medium || 0) + (cves.low || 0) + (cves.unknown || 0)}`;
+  } else {
+    cveVal.textContent = '...';
+    cveVal.style.color = 'var(--muted)';
+    cveSub.textContent = 'Loading...';
+  }
+
+  document.getElementById('sp-kpi-web').textContent = `${w.up ?? 0} / ${w.total ?? 0}`;
+  const webSub = document.getElementById('sp-kpi-web-sub');
+  if (w.down > 0) webSub.innerHTML = `<span style="color:#f87171;">${w.down} down</span>`;
+  else if (w.degraded > 0) webSub.innerHTML = `<span style="color:#fbbf24;">${w.degraded} degraded</span>`;
+  else webSub.textContent = 'healthy';
+
+  document.getElementById('sp-kpi-sbom').textContent = sbomLoaded ? String(sbom.total_components ?? 0) : '...';
+
+  // Alert box
+  const alertHosts = data.alert_hosts || [];
+  const alertsEl = document.getElementById('sp-dash-alerts');
+  if (alertsEl) {
+    if (alertHosts.length > 0 || w.down > 0 || w.degraded > 0 || w.tls_issues > 0) {
+      const danger = alertHosts.length > 0 || w.down > 0;
+      const totalIssues = alertHosts.length + (w.down || 0) + (w.degraded || 0);
+      let rows = alertHosts.slice(0, 5).map(ah =>
+        `<a href="/sp/hosts/${encodeURIComponent(ah.id)}" class="sp-list-link">
+          <span><strong>${escHtml(ah.name)}</strong> <span class="sp-muted">${escHtml(ah.hostname || ah.last_connected_ip || '')}</span></span>
+          <span class="sp-badge sp-badge-${escHtml(ah.status)}">${escHtml(ah.status)}</span>
+        </a>`
+      ).join('');
+      if (w.down > 0 || w.degraded > 0 || w.tls_issues > 0) {
+        let wBadges = '';
+        if (w.down > 0) wBadges += `<span class="sp-badge sp-badge-down">${w.down} down</span>`;
+        if (w.degraded > 0) wBadges += `<span class="sp-badge sp-badge-degraded">${w.degraded} degraded</span>`;
+        if (w.tls_issues > 0) wBadges += `<span class="sp-badge sp-badge-tls-warning">${w.tls_issues} TLS</span>`;
+        rows += `<a href="/websites" class="sp-list-link"><span>Websites Monitor</span><span class="sp-row-wrap">${wBadges}</span></a>`;
+      }
+      alertsEl.className = `sp-card ${danger ? 'sp-card-danger' : 'sp-card-warn'}`;
+      alertsEl.innerHTML = `<div class="sp-row-between" style="margin-bottom:8px;">
+        <strong>Attention Required</strong>
+        <span class="sp-badge ${danger ? 'sp-badge-offline' : 'sp-badge-pending'}">${totalIssues}</span>
+      </div>${rows}`;
+      alertsEl.style.display = '';
+    } else {
+      alertsEl.style.display = 'none';
+      alertsEl.innerHTML = '';
+    }
+  }
+
+  // Website card
+  document.getElementById('sp-web-card-val').textContent = `${w.up ?? 0} / ${w.total ?? 0} UP`;
+  const webBadges = document.getElementById('sp-web-card-badges');
+  if (webBadges) {
+    let tlsBadge = '';
+    if (w.tls_issues > 0) tlsBadge = `<span class="sp-badge sp-badge-tls-warning">${w.tls_issues} TLS warn</span>`;
+    else if (w.total > 0) tlsBadge = `<span class="sp-badge sp-badge-tls-ok">TLS OK</span>`;
+    webBadges.innerHTML = `${tlsBadge}<a href="/websites" class="sp-btn sp-btn-sm">PC View</a>`;
+  }
+
+  // Hosts list (top 8)
+  document.getElementById('sp-dash-hosts-title').textContent = `Hosts (${h.total ?? 0})`;
+  const hostsListEl = document.getElementById('sp-dash-hosts-list');
+  const spHosts = data.sp_hosts || [];
+  if (hostsListEl) {
+    if (spHosts.length === 0) {
+      hostsListEl.innerHTML = '<div class="sp-card sp-muted">まだホストが登録されていません。PC 版の <a href="/hosts">Hosts 画面</a> から登録してください。</div>';
+    } else {
+      hostsListEl.innerHTML = spHosts.map(sh => {
+        const cpuPct = sh.cpu_percent !== null && sh.cpu_percent !== undefined ? Number(sh.cpu_percent) : null;
+        const memPct = sh.mem_percent !== null && sh.mem_percent !== undefined ? Number(sh.mem_percent) : null;
+        const cpuCls = cpuPct !== null && cpuPct >= 85 ? 'danger' : (cpuPct !== null && cpuPct >= 65 ? 'warn' : 'ok');
+        const memCls = memPct !== null && memPct >= 90 ? 'danger' : (memPct !== null && memPct >= 75 ? 'warn' : 'ok');
+        const subLine = sh.hostname || sh.endpoint_url || ('reverse' + (sh.last_connected_ip ? ` (${sh.last_connected_ip})` : ''));
+        const cveHtml = (sh.cve_count === null || sh.cve_count === undefined)
+          ? `<span class="mono">CVEs: <strong style="color:var(--muted);">...</strong></span>`
+          : `<span class="mono">CVEs: <strong style="color:${sh.cve_count > 0 ? '#fca5a5' : 'var(--text)'};">${sh.cve_count}</strong></span>`;
+        return `<a href="/sp/hosts/${encodeURIComponent(sh.id)}" class="sp-host-card">
+          <div class="sp-row-between">
+            <span class="sp-host-name">${escHtml(sh.name)}</span>
+            <span class="sp-badge sp-badge-${escHtml(sh.status)}">${escHtml(sh.status)}</span>
+          </div>
+          <div class="sp-muted mono" style="margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(subLine)}</div>
+          <div class="sp-meter-grid">
+            <div>
+              <div class="sp-meter-label"><span>CPU</span><span class="mono">${cpuPct !== null ? cpuPct.toFixed(1) + '%' : '-'}</span></div>
+              <div class="sp-meter-track"><div class="sp-meter-fill ${cpuCls}" style="width:${Math.min(cpuPct || 0, 100)}%;"></div></div>
+            </div>
+            <div>
+              <div class="sp-meter-label"><span>Memory</span><span class="mono">${memPct !== null ? Math.round(memPct) + '%' : '-'}</span></div>
+              <div class="sp-meter-track"><div class="sp-meter-fill ${memCls}" style="width:${Math.min(memPct || 0, 100)}%;"></div></div>
+            </div>
+          </div>
+          <div class="sp-row-between sp-muted" style="margin-top:8px;">
+            <span>${escHtml(sh.os_name)} ${escHtml(sh.os_version)} <span class="mono">${escHtml(sh.arch)}</span></span>
+            ${cveHtml}
+          </div>
+        </a>`;
+      }).join('');
+    }
+  }
+
+  // Recent Audits
+  const auditsEl = document.getElementById('sp-dash-audits');
+  const audits = data.recent_audits || [];
+  if (auditsEl) {
+    if (audits.length === 0) {
+      auditsEl.innerHTML = '<div class="sp-muted">No audit records yet.</div>';
+    } else {
+      auditsEl.innerHTML = audits.map((a, idx) => {
+        const border = idx < audits.length - 1 ? 'border-bottom:1px solid var(--border);' : '';
+        const mmdd = (a.created_at || '').slice(5, 16);
+        return `<div style="padding:8px 0; ${border}">
+          <div class="sp-row-between">
+            <strong class="mono" style="font-size:12px;">${escHtml(a.action)}</strong>
+            <span class="sp-muted mono" style="font-size:11px;">${escHtml(mmdd)}</span>
+          </div>
+          <div class="sp-muted" style="font-size:12px; margin-top:2px; word-break:break-word;">
+            ${escHtml(a.username)}${a.target ? ` &middot; <span class="mono">${escHtml(a.target)}</span>` : ''}
+          </div>
+        </div>`;
+      }).join('');
+    }
+  }
+}
+
+async function loadSpDashboard({progressive = false, manual = false} = {}) {
+  const gen = ++_spDashGen;
+  const btn = document.getElementById('sp-dash-refresh-btn');
+  if (manual && btn) btn.disabled = true;
+  const qsBase = 'audit_limit=8&include_sp_hosts=true';
+
+  try {
+    if (progressive) {
+      let fullApplied = false;
+      const fastP = fetch(`/api/v1/dashboard/summary?include_sbom_cve=false&${qsBase}`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && gen === _spDashGen && !fullApplied) {
+            _spDashLoaded = true;
+            renderSpDashboard(data);
+          }
+        })
+        .catch(() => {});
+      const fullP = fetch(`/api/v1/dashboard/summary?include_sbom_cve=true&${qsBase}`)
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(data => {
+          if (gen === _spDashGen) {
+            fullApplied = true;
+            _spDashLoaded = true;
+            renderSpDashboard(data);
+          }
+        });
+      await Promise.all([fastP, fullP]);
+    } else {
+      const res = await fetch(`/api/v1/dashboard/summary?include_sbom_cve=true&${qsBase}`);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (gen === _spDashGen) {
+        _spDashLoaded = true;
+        renderSpDashboard(data);
+      }
+    }
+  } catch (_) {
+    if (gen === _spDashGen && !_spDashLoaded) {
+      document.getElementById('sp-dash-updated').textContent = 'Load failed';
+    }
+  } finally {
+    if (manual && btn) btn.disabled = false;
+  }
+}
+
+function startSpDashAutoRefresh() {
+  stopSpDashAutoRefresh();
+  _spDashTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') loadSpDashboard({progressive: false});
+  }, SP_DASH_REFRESH_MS);
+}
+
+function stopSpDashAutoRefresh() {
+  if (_spDashTimer) { clearInterval(_spDashTimer); _spDashTimer = null; }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    loadSpDashboard({progressive: false});
+    startSpDashAutoRefresh();
+  } else {
+    stopSpDashAutoRefresh();
+  }
+});
+
+loadSpDashboard({progressive: true});
+startSpDashAutoRefresh();
+</script>
+{% endblock %}

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>{% block title %}HostOps Mobile{% endblock %}</title>
+  <link rel="manifest" href="/sp/manifest.webmanifest">
+  <link rel="icon" href="/static/sp-icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/sp-icon.svg">
+  <link rel="stylesheet" href="/static/sp.css">
+  {% block head_extra %}{% endblock %}
+</head>
+<body>
+  <header class="sp-header">
+    <div class="sp-header-inner">
+      <div class="sp-header-left">
+        {% block back_link %}{% endblock %}
+        <h1 class="sp-header-title">{% block header_title %}HostOps{% endblock %}</h1>
+      </div>
+      <div class="sp-header-actions">
+        <button type="button" class="sp-icon-btn" onclick="window.location.reload()" aria-label="Reload">Reload</button>
+        <a href="{% block pc_url %}/{% endblock %}" class="sp-icon-btn">PC</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="sp-main">
+    {% block content %}{% endblock %}
+  </main>
+
+  <nav class="sp-bottom-nav" aria-label="Mobile Navigation">
+    <div class="sp-bottom-nav-inner">
+      <a href="/sp" class="sp-nav-item {% if active_tab == 'home' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 10.5L12 3l9 7.5"></path>
+          <path d="M5 9.5V20h14V9.5"></path>
+        </svg>
+        <span>Home</span>
+      </a>
+      <a href="/sp/hosts" class="sp-nav-item {% if active_tab == 'hosts' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="7" rx="2"></rect>
+          <rect x="3" y="13" width="18" height="7" rx="2"></rect>
+          <circle cx="7" cy="7.5" r="1"></circle>
+          <circle cx="7" cy="16.5" r="1"></circle>
+        </svg>
+        <span>Hosts</span>
+      </a>
+      <a href="/sp/more" class="sp-nav-item {% if active_tab == 'more' %}active{% endif %}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="17" x2="20" y2="17"></line>
+        </svg>
+        <span>Menu</span>
+      </a>
+    </div>
+  </nav>
+
+  <script>
+    function escHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    }
+    function fmtBytes(bytes) {
+      if (!bytes || bytes <= 0) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let i = 0;
+      let val = bytes;
+      while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+      return val.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+    }
+    function fmtUptimeSec(sec) {
+      if (sec === null || sec === undefined || sec < 0) return '-';
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      if (d > 0) return `${d}d ${h}h`;
+      if (h > 0) return `${h}h ${m}m`;
+      return `${m}m`;
+    }
+    function formatApiError(err, fallback = 'Request failed') {
+      if (!err) return fallback;
+      if (typeof err === 'string') return err;
+      const d = err.detail;
+      if (typeof d === 'string' && d.trim()) return d;
+      if (Array.isArray(d) && d.length) {
+        return d.map(item => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            const loc = Array.isArray(item.loc) ? item.loc.filter(p => p !== 'body').join('.') : '';
+            const msg = item.msg || JSON.stringify(item);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return String(item);
+        }).join('; ');
+      }
+      if (d && typeof d === 'object') return JSON.stringify(d);
+      if (typeof err.message === 'string' && err.message.trim()) return err.message;
+      return fallback;
+    }
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,965 @@
+{% extends "base.html" %}
+{% block title %}Settings - HostOps{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<div class="grid grid-2">
+  <div class="card">
+    <h2>Server Configuration</h2>
+    <table>
+      <tr><th>Listen Address</th><td class="mono">{{ settings.host }}:{{ settings.port }}</td></tr>
+      <tr><th>Telemetry Poll Interval</th><td class="mono">{{ settings.telemetry_interval_sec }}s</td></tr>
+      <tr><th>SBOM Poll Interval</th><td class="mono">{{ settings.sbom_interval_hours }}h</td></tr>
+      <tr><th>Metric Retention</th><td class="mono">{{ settings.metric_retention_days }} days</td></tr>
+      <tr><th>OSV Vulnerability Sync</th><td class="mono">{{ settings.osv_enabled }}</td></tr>
+      <tr><th>Passkey Callback</th><td class="mono">{{ passkey_callback_url }} (RP: {{ passkey_rp_id }})</td></tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>My Account</h2>
+    <table>
+      <tr><th>Username</th><td class="mono">{{ user.username }}</td></tr>
+      <tr><th>Role</th><td class="mono">{{ user.role }}</td></tr>
+      <tr><th>Status</th><td><span class="badge {{ 'badge-online' if user.is_active else 'badge-offline' }}">{{ 'active' if user.is_active else 'inactive' }}</span></td></tr>
+      <tr><th>Created</th><td class="mono" style="color:var(--muted);">{{ user.created_at.strftime('%Y-%m-%d') }}</td></tr>
+    </table>
+    <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
+      <button type="button" class="btn btn-primary" onclick="openSelfPasswordModal()">Change Password</button>
+      <button type="button" class="btn" onclick="openSelfUsernameModal()">Change Username</button>
+      {% if user.role == 'admin' %}
+      <a class="btn" href="/users">Open User Management</a>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:20px;">
+  <h2>Passkeys (WebAuthn)</h2>
+  <p style="color:var(--muted); margin-top:0;">
+    各ユーザーごとに複数の Passkey（Touch ID / Face ID / Windows Hello / セキュリティキー等）を登録できます。
+    Passkey が 1 つ以上登録されているユーザーは、パスワードでログインした場合でも自動的に <span class="mono">{{ passkey_callback_url }}</span> の Passkey 認証へリダイレクトされます（登録済み Passkey をすべて削除するとパスワード単独ログインに戻ります）。
+  </p>
+  {% if passkey_notice == 'registered' %}
+  <div class="alert alert-ok">Passkey を登録しました。</div>
+  {% endif %}
+  <div id="pk-status"></div>
+  <form class="form-row" onsubmit="startRegisterPasskey(event)" style="margin-bottom:12px;">
+    <div class="field" style="flex:1; min-width:220px;">
+      <label for="pk-name">Passkey Name</label>
+      <input id="pk-name" maxlength="128" placeholder="e.g. MacBook Touch ID / YubiKey">
+    </div>
+    <button id="pk-register-btn" type="submit" class="btn btn-primary">Register Passkey</button>
+  </form>
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Transports / Sync</th>
+        <th>Created</th>
+        <th>Last Used</th>
+        <th style="text-align:right;">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for pk in my_passkeys %}
+      <tr>
+        <td><strong>{{ pk.name }}</strong></td>
+        <td class="mono" style="color:var(--muted);">
+          {{ (pk.transports_json | join(', ')) if pk.transports_json else '-' }}
+          {% if pk.backup_state %}
+          <span class="badge badge-online" style="margin-left:6px;">synced</span>
+          {% elif pk.backup_eligible %}
+          <span class="badge badge-low" style="margin-left:6px;">sync-eligible</span>
+          {% endif %}
+        </td>
+        <td class="mono" style="color:var(--muted);">{{ pk.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</td>
+        <td class="mono" style="color:var(--muted);">{{ pk.last_used_at.strftime('%Y-%m-%d %H:%M UTC') if pk.last_used_at else '-' }}</td>
+        <td style="text-align:right;">
+          <div style="display:inline-flex; gap:6px;">
+            <button type="button" class="btn btn-sm" data-pk-id="{{ pk.id }}" data-pk-name="{{ pk.name }}" onclick="renameMyPasskey(this)">Rename</button>
+            <button type="button" class="btn btn-sm btn-danger" data-pk-id="{{ pk.id }}" data-pk-name="{{ pk.name }}" onclick="deleteMyPasskey(this)">Delete</button>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" style="color:var(--muted);">登録済みの Passkey はありません。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if user.role == 'admin' %}
+<div class="card" style="margin-top:20px;">
+  <h2>Gemini AI (Google AI Studio)</h2>
+  <p style="color:var(--muted); margin-top:0;">ホスト詳細画面のトラブルシューティングチャットで使用する Google AI Studio Gemini API キーを設定します（暗号化して保存されます）。</p>
+  <div class="grid grid-2" style="margin-bottom:14px;">
+    <table>
+      <tr>
+        <th>Status</th>
+        <td class="mono">
+          {% if gemini_cfg and gemini_cfg.api_key %}
+          <span class="badge badge-online">Configured</span>
+          {% else %}
+          <span class="badge badge-pending">Not Configured</span>
+          {% endif %}
+        </td>
+      </tr>
+      <tr><th>Source</th><td class="mono" id="g-source">{{ gemini_cfg.source if gemini_cfg else 'none' }}</td></tr>
+      <tr><th>API Key</th><td class="mono" id="g-masked">{{ gemini_masked_key or '(not set)' }}</td></tr>
+      <tr><th>Model</th><td class="mono" id="g-model-cur">{{ gemini_cfg.model if gemini_cfg else 'gemini-4-hydrogen' }}</td></tr>
+      <tr>
+        <th>Updated</th>
+        <td class="mono" style="color:var(--muted);">
+          {% if gemini_cfg and gemini_cfg.updated_at %}
+          {{ gemini_cfg.updated_at.strftime('%Y-%m-%d %H:%M UTC') }} ({{ gemini_cfg.updated_by or '-' }})
+          {% else %}-{% endif %}
+        </td>
+      </tr>
+    </table>
+    <form onsubmit="saveGeminiSettings(event)" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="field">
+        <label>Google AI Studio API Key</label>
+        <input id="g-api-key" type="password" autocomplete="off" placeholder="AIza... (空欄の場合は既存キーを維持)">
+      </div>
+      <div class="field">
+        <label>Model</label>
+        <input id="g-model" value="{{ gemini_cfg.model if gemini_cfg else 'gemini-4-hydrogen' }}" required>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="submit" class="btn btn-primary">Save</button>
+        <button type="button" class="btn" onclick="testGeminiSettings()">Test Connection</button>
+        {% if gemini_cfg and gemini_cfg.source == 'db' %}
+        <button type="button" class="btn btn-danger" onclick="removeGeminiKey()">Remove Saved Key</button>
+        {% endif %}
+      </div>
+    </form>
+  </div>
+  <div id="g-status"></div>
+</div>
+
+<div id="discord-bots-card" class="card" style="margin-top:20px;">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:8px;">
+    <div>
+      <h2 style="margin:0;">Notification Targets (Discord Bots &amp; Webhooks / Secota Manor)</h2>
+      <p style="color:var(--muted); margin:4px 0 0;">複数の Discord Bot（Bot Token + Channel ID）、Discord Webhook URL、および Secota Manor Incoming Webhook を登録し、ホスト別の通知ルールで利用します（シークレットは暗号化して保存されます）。</p>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <button type="button" class="btn btn-sm" onclick="loadDiscordBots()">Refresh</button>
+      <button type="button" class="btn btn-sm btn-primary" onclick="openDiscordBotModal()">+ Add Notification Target</button>
+    </div>
+  </div>
+  <div id="discord-bots-status" style="margin-bottom:10px;"></div>
+  <div class="table-scroll">
+    <table id="discord-bots-table">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Mode</th>
+          <th>Target / Secret</th>
+          <th>Enabled</th>
+          <th>Rules</th>
+          <th>Last Test</th>
+          <th style="text-align:right;">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="discord-bots-tbody">
+        <tr><td colspan="7" style="color:var(--muted);">Loading Discord bots...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card" style="margin-top:20px;">
+  <h2>OS Package Updates (Periodic Check &amp; Auto-Apply)</h2>
+  <p style="color:var(--muted); margin-top:0;">管理ホスト全体の OS パッケージ定期チェック間隔と、自動適用・自動再起動を許可するメンテナンス時間帯（JST）を設定します。ホストごとの自動適用モード・再起動許可は各ホスト詳細画面の Updates タブで設定します。</p>
+  <div id="os-upd-status" style="margin-bottom:10px;"></div>
+  <form onsubmit="saveOsUpdateSettings(event)">
+    <div class="form-row">
+      <div class="field" style="flex:1; min-width:180px;">
+        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+          <input type="checkbox" id="os-upd-enabled" checked style="width:auto;">
+          <span>Enable Periodic OS Update Checks</span>
+        </label>
+      </div>
+      <div class="field" style="flex:1; min-width:140px;">
+        <label>Check Interval (Hours, 1-168)</label>
+        <input id="os-upd-interval" type="number" min="1" max="168" value="12" required>
+      </div>
+      <div class="field" style="flex:1; min-width:140px;">
+        <label>Max Concurrent Hosts (1-10)</label>
+        <input id="os-upd-concurrency" type="number" min="1" max="10" value="3" required>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field" style="flex:1; min-width:160px;">
+        <label>Maintenance Window Start (JST, HH:MM)</label>
+        <input id="os-upd-win-start" type="text" pattern="^$|^([01]\d|2[0-3]):[0-5]\d$" placeholder="03:00 (空欄で常時許可)">
+      </div>
+      <div class="field" style="flex:1; min-width:160px;">
+        <label>Maintenance Window End (JST, HH:MM)</label>
+        <input id="os-upd-win-end" type="text" pattern="^$|^([01]\d|2[0-3]):[0-5]\d$" placeholder="05:00 (空欄で常時許可)">
+      </div>
+      <div class="field" style="flex:1; min-width:200px; display:flex; flex-direction:column; justify-content:flex-end;">
+        <div class="mono" style="font-size:12px; color:var(--muted);" id="os-upd-meta">Loading...</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <button type="submit" class="btn btn-primary" id="os-upd-save-btn">Save OS Update Settings</button>
+      <span style="font-size:12px; color:var(--muted);">開始・終了時刻を両方空欄にすると常時許可になります（日跨ぎ例: <code>23:00</code>〜<code>03:00</code> も可）。</span>
+    </div>
+  </form>
+</div>
+
+<div class="card" style="margin-top:20px;">
+  <h2>PKI &amp; mTLS Certificate Management</h2>
+  <p style="color:var(--muted); margin-top:0;">管理サーバ独自の Root CA、管理サーバ用クライアント証明書、各エージェント用サーバ証明書を発行・管理します。</p>
+
+  <div class="grid grid-2" style="margin-bottom:16px;">
+    <div style="border:1px solid var(--border, #2a2f3a); border-radius:6px; padding:12px;">
+      <h3 style="margin-top:0;">Root CA</h3>
+      {% if ca_cert %}
+      <table>
+        <tr><th>Common Name</th><td class="mono">{{ ca_cert.common_name }}</td></tr>
+        <tr><th>Fingerprint (SHA-256)</th><td class="mono" style="word-break:break-all;">{{ ca_cert.fingerprint_sha256 }}</td></tr>
+        <tr><th>Valid Until</th><td class="mono">{{ ca_cert.not_after.strftime('%Y-%m-%d %H:%M UTC') }}</td></tr>
+      </table>
+      <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+        <a class="btn btn-sm" href="/api/v1/pki/ca.crt">Download ca.crt</a>
+        <button type="button" class="btn btn-sm btn-danger" onclick="initCA(true)">Rotate CA (+ Client Cert)</button>
+      </div>
+      {% else %}
+      <p style="color:var(--muted);">Root CA が未初期化です。</p>
+      <form class="form-row" onsubmit="initCAForm(event)">
+        <div class="field" style="flex:1;"><label>CA Common Name</label><input id="ca-cn" value="HostOps Internal CA" required></div>
+        <div class="field" style="width:110px;"><label>Valid Days</label><input id="ca-days" type="number" value="3650" min="30" max="7300"></div>
+        <button type="submit" class="btn btn-primary">Initialize Root CA</button>
+      </form>
+      {% endif %}
+    </div>
+
+    <div style="border:1px solid var(--border, #2a2f3a); border-radius:6px; padding:12px;">
+      <h3 style="margin-top:0;">Management Server Client Certificate</h3>
+      {% if client_cert %}
+      <table>
+        <tr><th>Common Name</th><td class="mono">{{ client_cert.common_name }}</td></tr>
+        <tr><th>Fingerprint (SHA-256)</th><td class="mono" style="word-break:break-all;">{{ client_cert.fingerprint_sha256 }}</td></tr>
+        <tr><th>Valid Until</th><td class="mono">{{ client_cert.not_after.strftime('%Y-%m-%d %H:%M UTC') }}</td></tr>
+      </table>
+      <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+        <a class="btn btn-sm" href="/api/v1/pki/certs/{{ client_cert.id }}/cert.pem">Download client.crt</a>
+        <button type="button" class="btn btn-sm" onclick="issueClientCert()">Reissue Client Cert</button>
+      </div>
+      {% else %}
+      <p style="color:var(--muted);">クライアント証明書がありません。Root CA を初期化してから発行してください。</p>
+      {% if ca_cert %}
+      <button type="button" class="btn btn-primary" onclick="issueClientCert()">Issue Client Cert</button>
+      {% endif %}
+      {% endif %}
+    </div>
+  </div>
+
+  {% if ca_cert %}
+  <h3>Agent Server Certificates</h3>
+  <form class="form-row" onsubmit="issueAgentCert(event)" style="margin-bottom:12px;">
+    <div class="field"><label>Name</label><input id="ag-name" placeholder="web-01" required></div>
+    <div class="field"><label>Common Name (CN)</label><input id="ag-cn" placeholder="10.0.0.15 or web-01.internal" required></div>
+    <div class="field" style="flex:1;"><label>SANs (comma-separated IP/DNS)</label><input id="ag-sans" placeholder="10.0.0.15, web-01.internal, 127.0.0.1"></div>
+    <div class="field">
+      <label>Linked Host (optional)</label>
+      <select id="ag-host">
+        <option value="">(none)</option>
+        {% for h in hosts %}
+        <option value="{{ h.id }}">{{ h.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field" style="width:100px;"><label>Valid Days</label><input id="ag-days" type="number" value="825" min="7" max="3650"></div>
+    <button type="submit" class="btn btn-primary">Issue Agent Cert</button>
+  </form>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>CN / SANs</th>
+        <th>Status</th>
+        <th>Last Seen</th>
+        <th>Expires</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in agent_certs %}
+      <tr>
+        <td>{{ c.name }}</td>
+        <td class="mono">{{ c.common_name }}{% if c.sans_json %}<br><span style="color:var(--muted); font-size:12px;">{{ c.sans_json | join(', ') }}</span>{% endif %}</td>
+        <td class="mono">{{ 'active' if c.is_active else 'revoked' }}</td>
+        <td class="mono" style="color:var(--muted);">{{ c.host.last_seen_at.strftime('%Y-%m-%d %H:%M UTC') if c.is_active and c.host and c.host.last_seen_at else '-' }}</td>
+        <td class="mono" style="color:var(--muted);">{{ c.not_after.strftime('%Y-%m-%d') }}</td>
+        <td style="display:flex; gap:6px; flex-wrap:wrap;">
+          <a class="btn btn-sm" href="/api/v1/pki/certs/{{ c.id }}/bundle.zip">Bundle ZIP</a>
+          <a class="btn btn-sm" href="/api/v1/pki/certs/{{ c.id }}/cert.pem">cert.pem</a>
+          {% if c.is_active %}
+          <button type="button" class="btn btn-sm btn-danger" onclick="revokeCert('{{ c.id }}')">Revoke</button>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" style="color:var(--muted);">発行済みのエージェント証明書はありません。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+
+<div id="discord-bot-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="db-modal-title" onclick="if (event.target === this) closeDiscordBotModal()">
+  <div class="modal-dialog" style="width:min(580px, 96vw); max-height:90vh;">
+    <div class="modal-header">
+      <h3 id="db-modal-title" style="margin:0;">Add Discord Bot</h3>
+      <button type="button" class="btn btn-sm" onclick="closeDiscordBotModal()">Close</button>
+    </div>
+    <form id="db-bot-form" onsubmit="submitDiscordBotForm(event)" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="form-row">
+        <div class="field" style="flex:2; min-width:200px;">
+          <label for="db-name">Bot Name</label>
+          <input id="db-name" required maxlength="128" placeholder="e.g. Infra Alerts Bot / Security Traffic Bot">
+        </div>
+        <div class="field" style="min-width:160px;">
+          <label for="db-type">Connection Mode</label>
+          <select id="db-type" onchange="onDiscordBotTypeChange()">
+            <option value="bot">Discord Bot (Token + Channel ID)</option>
+            <option value="webhook">Discord Webhook URL</option>
+            <option value="secota_webhook">Secota Manor Incoming Webhook</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="db-bot-fields" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="field">
+          <label for="db-token">Bot Token</label>
+          <input id="db-token" type="password" autocomplete="off" placeholder="Bot Token (編集時に空欄なら既存値を維持)">
+        </div>
+        <div class="field">
+          <label for="db-channel">Default Channel ID (Snowflake)</label>
+          <input id="db-channel" maxlength="32" placeholder="123456789012345678">
+        </div>
+      </div>
+
+      <div id="db-webhook-fields" style="display:none; flex-direction:column; gap:10px;">
+        <div class="field">
+          <label for="db-webhook-url">Webhook URL</label>
+          <input id="db-webhook-url" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/... (編集時に空欄なら既存値を維持)">
+        </div>
+        <div class="field">
+          <label for="db-username">Username Override (optional)</label>
+          <input id="db-username" maxlength="80" placeholder="e.g. HostOps Monitor">
+        </div>
+      </div>
+
+      <div id="db-secota-fields" style="display:none; flex-direction:column; gap:10px;">
+        <div class="field">
+          <label for="db-secota-url">Secota Webhook URL</label>
+          <input id="db-secota-url" type="password" autocomplete="off" placeholder="https://chat.example.com/api/webhooks/incoming/&lt;uuid&gt;/&lt;token&gt; または .../incoming/&lt;uuid&gt;">
+        </div>
+        <div class="field">
+          <label for="db-secota-token">Bearer Token (URL にトークンを含めない場合のみ必須)</label>
+          <input id="db-secota-token" type="password" autocomplete="off" placeholder="whin_... (URL トークン形式の場合は空欄で可)">
+        </div>
+        <div class="field">
+          <label for="db-secota-username">Username Override (optional, max 32 chars)</label>
+          <input id="db-secota-username" maxlength="32" placeholder="e.g. HostOps Monitor">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="db-desc">Description (optional)</label>
+        <input id="db-desc" maxlength="500" placeholder="用途・通知先チャンネルの説明">
+      </div>
+
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input id="db-enabled" type="checkbox" checked> Enabled
+      </label>
+
+      <div id="db-form-error" class="alert alert-error" style="display:none; margin:0;"></div>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button type="button" class="btn" onclick="closeDiscordBotModal()">Cancel</button>
+        <button type="submit" id="db-submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<div id="self-username-modal" class="modal-backdrop" onclick="if (event.target === this) closeSelfUsernameModal()">
+  <div class="modal-dialog" style="width:min(440px, 100%);">
+    <div class="modal-header">
+      <h3>Change Username</h3>
+      <button type="button" class="btn btn-sm" onclick="closeSelfUsernameModal()">Close</button>
+    </div>
+    <div class="alert" style="font-size:12px; margin-bottom:10px;">
+      ログイン用ユーザー名を変更します。現在のブラウザセッションは維持され、他端末のセッションは即時失効します。
+    </div>
+    <div id="self-un-status"></div>
+    <form id="self-un-form" onsubmit="submitSelfUsername(event)" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="field">
+        <label for="self-un-new">New Username</label>
+        <input id="self-un-new" required minlength="2" maxlength="64" autocomplete="username" placeholder="2〜64文字（空白不可）">
+      </div>
+      <div class="field">
+        <label for="self-un-password">Current Password</label>
+        <input id="self-un-password" type="password" required autocomplete="current-password">
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button type="button" class="btn" onclick="closeSelfUsernameModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="self-un-submit">Update Username</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function initCAForm(ev) {
+  ev.preventDefault();
+  const res = await fetch('/api/v1/pki/ca/init', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      common_name: document.getElementById('ca-cn').value,
+      valid_days: parseInt(document.getElementById('ca-days').value, 10) || 3650,
+      issue_client: true,
+    })
+  });
+  if (res.ok) location.reload();
+  else alert('Failed to initialize CA: ' + await res.text());
+}
+async function initCA(confirmRotate) {
+  if (confirmRotate && !confirm('Rotate Root CA and reissue Management Server client certificate? Existing agent certs signed by the old CA will no longer be trusted.')) return;
+  const res = await fetch('/api/v1/pki/ca/init', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({common_name: 'HostOps Internal CA', valid_days: 3650, issue_client: true})
+  });
+  if (res.ok) location.reload();
+  else alert('Failed to rotate CA');
+}
+async function issueClientCert() {
+  const res = await fetch('/api/v1/pki/client/issue', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({common_name: 'hostops-server', valid_days: 825})
+  });
+  if (res.ok) location.reload();
+  else alert('Failed to issue client cert');
+}
+async function issueAgentCert(ev) {
+  ev.preventDefault();
+  const sansRaw = document.getElementById('ag-sans').value;
+  const sans = sansRaw.split(',').map(s => s.trim()).filter(Boolean);
+  const hostId = document.getElementById('ag-host').value || null;
+  const res = await fetch('/api/v1/pki/agents/issue', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      name: document.getElementById('ag-name').value,
+      common_name: document.getElementById('ag-cn').value,
+      sans,
+      host_id: hostId,
+      valid_days: parseInt(document.getElementById('ag-days').value, 10) || 825,
+    })
+  });
+  if (res.ok) location.reload();
+  else alert('Failed to issue agent cert: ' + await res.text());
+}
+async function revokeCert(id) {
+  if (!confirm('Revoke this certificate?')) return;
+  const res = await fetch('/api/v1/pki/certs/' + id + '/revoke', {method: 'POST'});
+  if (res.ok) location.reload();
+}
+async function saveGeminiSettings(ev) {
+  ev.preventDefault();
+  const el = document.getElementById('g-status');
+  const apiKey = document.getElementById('g-api-key').value.trim();
+  const model = document.getElementById('g-model').value.trim() || 'gemini-4-hydrogen';
+  const payload = { model };
+  if (apiKey) payload.api_key = apiKey;
+  const res = await fetch('/api/v1/settings/gemini', {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    el.innerHTML = '<div class="alert alert-ok">Gemini 設定を保存しました。画面を再読み込みします...</div>';
+    setTimeout(() => location.reload(), 500);
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Save failed'}));
+    el.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Save failed')}</div>`;
+  }
+}
+async function testGeminiSettings() {
+  const el = document.getElementById('g-status');
+  el.innerHTML = '<div class="alert">Testing Gemini API connection...</div>';
+  const apiKey = document.getElementById('g-api-key').value.trim();
+  const model = document.getElementById('g-model').value.trim() || 'gemini-4-hydrogen';
+  const payload = { model };
+  if (apiKey) payload.api_key = apiKey;
+  const res = await fetch('/api/v1/settings/gemini/test', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    const d = await res.json();
+    el.innerHTML = `<div class="alert alert-ok">接続成功 (${escHtml(d.model)}): ${escHtml(d.reply)}</div>`;
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Connection test failed'}));
+    el.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Connection test failed')}</div>`;
+  }
+}
+async function removeGeminiKey() {
+  if (!confirm('保存されている Gemini API キーを削除しますか？')) return;
+  const res = await fetch('/api/v1/settings/gemini', {method: 'DELETE'});
+  if (res.ok) location.reload();
+  else alert('Failed to remove Gemini API key');
+}
+
+if (window.location.search.includes('passkey=') && window.history && window.history.replaceState) {
+  const url = new URL(window.location.href);
+  url.searchParams.delete('passkey');
+  window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+}
+
+async function startRegisterPasskey(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('pk-register-btn');
+  const statusEl = document.getElementById('pk-status');
+  const name = document.getElementById('pk-name').value.trim() || 'Passkey';
+  statusEl.innerHTML = '';
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/v1/auth/passkey/register/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name}),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.redirect_url) {
+      throw new Error(formatApiError(data, 'Passkey 登録の開始に失敗しました'));
+    }
+    window.location.href = data.redirect_url;
+  } catch (err) {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(err && err.message ? err.message : 'Passkey 登録を開始できませんでした')}</div>`;
+    btn.disabled = false;
+  }
+}
+
+async function renameMyPasskey(btn) {
+  const id = btn.dataset.pkId;
+  const current = btn.dataset.pkName || '';
+  const next = prompt('新しい Passkey 名を入力してください:', current);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed) return;
+  const statusEl = document.getElementById('pk-status');
+  const res = await fetch(`/api/v1/auth/passkey/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: trimmed}),
+  });
+  const data = await res.json().catch(() => null);
+  if (res.ok) {
+    location.reload();
+  } else {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'Passkey 名の更新に失敗しました'))}</div>`;
+  }
+}
+
+async function deleteMyPasskey(btn) {
+  const id = btn.dataset.pkId;
+  const name = btn.dataset.pkName || id;
+  if (!confirm(`Passkey "${name}" を削除しますか？`)) return;
+  const statusEl = document.getElementById('pk-status');
+  const res = await fetch(`/api/v1/auth/passkey/${encodeURIComponent(id)}`, {method: 'DELETE'});
+  const data = await res.json().catch(() => null);
+  if (res.ok) {
+    location.reload();
+  } else {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'Passkey の削除に失敗しました'))}</div>`;
+  }
+}
+const CURRENT_USERNAME = {{ user.username | tojson }};
+
+function openSelfUsernameModal() {
+  const form = document.getElementById('self-un-form');
+  if (form) form.reset();
+  const statusEl = document.getElementById('self-un-status');
+  if (statusEl) statusEl.innerHTML = '';
+  const input = document.getElementById('self-un-new');
+  if (input) input.value = CURRENT_USERNAME;
+  const modal = document.getElementById('self-username-modal');
+  if (modal) {
+    modal.classList.add('open');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+}
+
+function closeSelfUsernameModal() {
+  const modal = document.getElementById('self-username-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+async function submitSelfUsername(ev) {
+  ev.preventDefault();
+  const statusEl = document.getElementById('self-un-status');
+  const submitBtn = document.getElementById('self-un-submit');
+  const newUsername = document.getElementById('self-un-new').value.trim();
+  const currentPassword = document.getElementById('self-un-password').value;
+
+  if (newUsername.length < 2 || newUsername.length > 64) {
+    statusEl.innerHTML = '<div class="alert alert-error">ユーザー名は2〜64文字で入力してください。</div>';
+    return;
+  }
+  if (/\s/.test(newUsername)) {
+    statusEl.innerHTML = '<div class="alert alert-error">ユーザー名に空白文字は使用できません。</div>';
+    return;
+  }
+  if (newUsername === CURRENT_USERNAME) {
+    statusEl.innerHTML = '<div class="alert alert-error">現在とは異なるユーザー名を入力してください。</div>';
+    return;
+  }
+
+  submitBtn.disabled = true;
+  statusEl.innerHTML = '';
+  try {
+    const res = await fetch('/api/v1/auth/me/username', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({new_username: newUsername, current_password: currentPassword}),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok) {
+      statusEl.innerHTML = '<div class="alert alert-ok">ユーザー名を変更しました。画面を再読み込みします...</div>';
+      setTimeout(() => location.reload(), 600);
+    } else {
+      statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'ユーザー名の変更に失敗しました'))}</div>`;
+    }
+  } catch (err) {
+    statusEl.innerHTML = '<div class="alert alert-error">通信エラーが発生しました。</div>';
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    const modal = document.getElementById('self-username-modal');
+    if (modal && modal.classList.contains('open')) closeSelfUsernameModal();
+    const dbModal = document.getElementById('discord-bot-modal');
+    if (dbModal && dbModal.classList.contains('open')) closeDiscordBotModal();
+  }
+});
+
+{% if user.role == 'admin' %}
+let discordBotsData = [];
+let editingDiscordBotId = null;
+
+function formatUtcShort(raw) {
+  if (!raw) return '-';
+  const s = String(raw).trim();
+  const iso = /(?:Z|[+-]\d{2}:?\d{2})$/.test(s) ? s : (s + 'Z');
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return s.replace('T', ' ').slice(0, 16);
+  const parts = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(d);
+  const map = {};
+  parts.forEach(p => { map[p.type] = p.value; });
+  return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute} JST`;
+}
+
+async function loadDiscordBots() {
+  const tbody = document.getElementById('discord-bots-tbody');
+  if (!tbody) return;
+  try {
+    const res = await fetch('/api/v1/discord/bots');
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      tbody.innerHTML = `<tr><td colspan="7" style="color:var(--danger);">${escHtml(formatApiError(data, 'Failed to load Discord bots'))}</td></tr>`;
+      return;
+    }
+    discordBotsData = Array.isArray(data) ? data : [];
+    renderDiscordBots();
+  } catch (err) {
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--danger);">Failed to load Discord bots.</td></tr>';
+  }
+}
+
+function renderDiscordBots() {
+  const tbody = document.getElementById('discord-bots-tbody');
+  if (!tbody) return;
+  if (!discordBotsData.length) {
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">登録済みの Discord Bot / Webhook はありません。「+ Add Discord Bot」から追加してください。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = discordBotsData.map(b => {
+    let modeBadge = '<span class="badge badge-online">Bot</span>';
+    let targetInfo = `<span class="mono" style="font-size:12px;">Ch: ${escHtml(b.default_channel_id || '-')}</span><br><span class="mono" style="color:var(--muted); font-size:11px;">Token: ${escHtml(b.masked_secret || '-')}</span>`;
+    if (b.bot_type === 'webhook') {
+      modeBadge = '<span class="badge badge-low">Webhook</span>';
+      targetInfo = `<span class="mono" style="font-size:12px;">${escHtml(b.masked_secret || '-')}</span>${b.username_override ? `<br><span style="color:var(--muted); font-size:11px;">as ${escHtml(b.username_override)}</span>` : ''}`;
+    } else if (b.bot_type === 'secota_webhook') {
+      modeBadge = '<span class="badge badge-medium">Secota</span>';
+      targetInfo = `<span class="mono" style="font-size:12px;">${escHtml(b.masked_secret || '-')}</span>${b.username_override ? `<br><span style="color:var(--muted); font-size:11px;">as ${escHtml(b.username_override)}</span>` : ''}`;
+    }
+    let testHtml = '<span style="color:var(--muted);">-</span>';
+    if (b.last_test_at) {
+      testHtml = b.last_test_ok
+        ? `<span class="badge badge-online">OK</span><br><span class="mono" style="color:var(--muted); font-size:11px;">${escHtml(formatUtcShort(b.last_test_at))}</span>`
+        : `<span class="badge badge-offline">Failed</span><br><span style="color:#fca5a5; font-size:11px;">${escHtml((b.last_error || 'error').slice(0, 80))}</span>`;
+    }
+    return `<tr>
+      <td><strong>${escHtml(b.name)}</strong>${b.description ? `<br><span style="color:var(--muted); font-size:12px;">${escHtml(b.description)}</span>` : ''}</td>
+      <td>${modeBadge}</td>
+      <td>${targetInfo}</td>
+      <td><input type="checkbox" ${b.is_enabled ? 'checked' : ''} onchange="toggleDiscordBot('${escHtml(b.id)}', this.checked)"></td>
+      <td class="mono">${escHtml(String(b.rule_count || 0))}</td>
+      <td>${testHtml}</td>
+      <td style="text-align:right;">
+        <div style="display:inline-flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+          <button type="button" class="btn btn-sm" onclick="testDiscordBot('${escHtml(b.id)}')">Test</button>
+          <button type="button" class="btn btn-sm" onclick="openDiscordBotModal('${escHtml(b.id)}')">Edit</button>
+          <button type="button" class="btn btn-sm btn-danger" onclick="deleteDiscordBot('${escHtml(b.id)}')">Delete</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function onDiscordBotTypeChange() {
+  const mode = document.getElementById('db-type').value;
+  document.getElementById('db-bot-fields').style.display = mode === 'bot' ? 'flex' : 'none';
+  document.getElementById('db-webhook-fields').style.display = mode === 'webhook' ? 'flex' : 'none';
+  document.getElementById('db-secota-fields').style.display = mode === 'secota_webhook' ? 'flex' : 'none';
+}
+
+function openDiscordBotModal(botId) {
+  const modal = document.getElementById('discord-bot-modal');
+  const errEl = document.getElementById('db-form-error');
+  errEl.style.display = 'none';
+  errEl.textContent = '';
+  const bot = botId ? discordBotsData.find(x => x.id === botId) : null;
+  editingDiscordBotId = bot ? bot.id : null;
+  document.getElementById('db-modal-title').textContent = bot ? `Edit Notification Target: ${bot.name}` : 'Add Notification Target';
+  document.getElementById('db-name').value = bot ? bot.name : '';
+  document.getElementById('db-type').value = bot ? bot.bot_type : 'bot';
+  document.getElementById('db-token').value = '';
+  document.getElementById('db-token').placeholder = bot && bot.bot_type === 'bot'
+    ? '空欄のまま保存すると既存 Token を維持'
+    : 'Bot Token を入力';
+  document.getElementById('db-channel').value = bot ? (bot.default_channel_id || '') : '';
+  document.getElementById('db-webhook-url').value = '';
+  document.getElementById('db-webhook-url').placeholder = bot && bot.bot_type === 'webhook'
+    ? '空欄のまま保存すると既存 Webhook URL を維持'
+    : 'https://discord.com/api/webhooks/...';
+  document.getElementById('db-username').value = bot && bot.bot_type === 'webhook' ? (bot.username_override || '') : '';
+  document.getElementById('db-secota-url').value = '';
+  document.getElementById('db-secota-url').placeholder = bot && bot.bot_type === 'secota_webhook'
+    ? '空欄のまま保存すると既存 Webhook URL を維持'
+    : 'https://chat.example.com/api/webhooks/incoming/<uuid>/<token>';
+  document.getElementById('db-secota-token').value = '';
+  document.getElementById('db-secota-token').placeholder = bot && bot.bot_type === 'secota_webhook'
+    ? '空欄のまま保存すると既存 Bearer Token を維持 (URL トークン形式なら不要)'
+    : 'whin_... (URL にトークンを含めない場合のみ入力)';
+  document.getElementById('db-secota-username').value = bot && bot.bot_type === 'secota_webhook' ? (bot.username_override || '') : '';
+  document.getElementById('db-desc').value = bot ? (bot.description || '') : '';
+  document.getElementById('db-enabled').checked = bot ? !!bot.is_enabled : true;
+  onDiscordBotTypeChange();
+  modal.classList.add('open');
+}
+
+function closeDiscordBotModal() {
+  const modal = document.getElementById('discord-bot-modal');
+  if (modal) modal.classList.remove('open');
+  editingDiscordBotId = null;
+}
+
+async function submitDiscordBotForm(ev) {
+  ev.preventDefault();
+  const errEl = document.getElementById('db-form-error');
+  const submitBtn = document.getElementById('db-submit');
+  const statusEl = document.getElementById('discord-bots-status');
+  errEl.style.display = 'none';
+
+  const botType = document.getElementById('db-type').value;
+  const payload = {
+    name: document.getElementById('db-name').value.trim(),
+    bot_type: botType,
+    description: document.getElementById('db-desc').value.trim(),
+    is_enabled: document.getElementById('db-enabled').checked,
+  };
+  if (botType === 'bot') {
+    const tok = document.getElementById('db-token').value.trim();
+    if (tok || !editingDiscordBotId) payload.bot_token = tok;
+    payload.default_channel_id = document.getElementById('db-channel').value.trim();
+  } else if (botType === 'webhook') {
+    const wh = document.getElementById('db-webhook-url').value.trim();
+    if (wh || !editingDiscordBotId) payload.webhook_url = wh;
+    payload.username_override = document.getElementById('db-username').value.trim();
+  } else if (botType === 'secota_webhook') {
+    const wh = document.getElementById('db-secota-url').value.trim();
+    if (wh || !editingDiscordBotId) payload.webhook_url = wh;
+    const tok = document.getElementById('db-secota-token').value.trim();
+    if (tok) payload.bot_token = tok;
+    payload.username_override = document.getElementById('db-secota-username').value.trim();
+  }
+
+  submitBtn.disabled = true;
+  try {
+    const url = editingDiscordBotId
+      ? `/api/v1/discord/bots/${encodeURIComponent(editingDiscordBotId)}`
+      : '/api/v1/discord/bots';
+    const method = editingDiscordBotId ? 'PATCH' : 'POST';
+    const res = await fetch(url, {
+      method,
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      errEl.textContent = formatApiError(data, '保存に失敗しました');
+      errEl.style.display = 'block';
+      return;
+    }
+    const wasEdit = !!editingDiscordBotId;
+    closeDiscordBotModal();
+    statusEl.innerHTML = `<div class="alert alert-ok">Discord Bot を${wasEdit ? '更新' : '追加'}しました。</div>`;
+    await loadDiscordBots();
+  } catch (err) {
+    errEl.textContent = '通信エラーが発生しました。';
+    errEl.style.display = 'block';
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+async function toggleDiscordBot(botId, enabled) {
+  const statusEl = document.getElementById('discord-bots-status');
+  const res = await fetch(`/api/v1/discord/bots/${encodeURIComponent(botId)}`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({is_enabled: !!enabled}),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, '更新に失敗しました'))}</div>`;
+  }
+  await loadDiscordBots();
+}
+
+async function testDiscordBot(botId) {
+  const statusEl = document.getElementById('discord-bots-status');
+  statusEl.innerHTML = '<div class="alert">テスト通知を送信しています...</div>';
+  try {
+    const res = await fetch(`/api/v1/discord/bots/${encodeURIComponent(botId)}/test`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data && data.ok) {
+      statusEl.innerHTML = `<div class="alert alert-ok">テスト通知を送信しました (HTTP ${escHtml(String(data.http_status || 200))})。</div>`;
+    } else {
+      const msg = (data && data.error) ? data.error : formatApiError(data, 'テスト通知の送信に失敗しました');
+      statusEl.innerHTML = `<div class="alert alert-error">${escHtml(msg)}</div>`;
+    }
+  } catch (err) {
+    statusEl.innerHTML = '<div class="alert alert-error">テスト送信中に通信エラーが発生しました。</div>';
+  }
+  await loadDiscordBots();
+}
+
+async function deleteDiscordBot(botId) {
+  const bot = discordBotsData.find(x => x.id === botId);
+  const label = bot ? bot.name : botId;
+  if (!confirm(`Discord Bot "${label}" を削除しますか？（紐づくホスト通知ルールも削除されます）`)) return;
+  const statusEl = document.getElementById('discord-bots-status');
+  const res = await fetch(`/api/v1/discord/bots/${encodeURIComponent(botId)}`, {method: 'DELETE'});
+  const data = await res.json().catch(() => null);
+  if (res.ok) {
+    statusEl.innerHTML = '<div class="alert alert-ok">Discord Bot を削除しました。</div>';
+  } else {
+    statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, '削除に失敗しました'))}</div>`;
+  }
+  await loadDiscordBots();
+}
+
+loadDiscordBots();
+
+async function loadOsUpdateSettings() {
+  const metaEl = document.getElementById('os-upd-meta');
+  try {
+    const res = await fetch('/api/v1/os-updates/settings');
+    if (!res.ok) return;
+    const d = await res.json();
+    document.getElementById('os-upd-enabled').checked = !!d.enabled;
+    document.getElementById('os-upd-interval').value = d.interval_hours ?? 12;
+    document.getElementById('os-upd-concurrency').value = d.concurrency ?? 3;
+    document.getElementById('os-upd-win-start').value = d.window_start_jst || '';
+    document.getElementById('os-upd-win-end').value = d.window_end_jst || '';
+    if (metaEl) {
+      const winBadge = d.in_maintenance_window
+        ? '<span class="badge badge-online">Window Active</span>'
+        : '<span class="badge badge-pending">Outside Window</span>';
+      const updTxt = d.updated_at ? `${formatUtcShort(d.updated_at)} (${d.updated_by || '-'})` : 'Default';
+      metaEl.innerHTML = `${winBadge} &middot; Updated: ${escHtml(updTxt)}`;
+    }
+  } catch (_) {}
+}
+
+async function saveOsUpdateSettings(ev) {
+  ev.preventDefault();
+  const statusEl = document.getElementById('os-upd-status');
+  const btn = document.getElementById('os-upd-save-btn');
+  const payload = {
+    enabled: document.getElementById('os-upd-enabled').checked,
+    interval_hours: parseInt(document.getElementById('os-upd-interval').value, 10) || 12,
+    concurrency: parseInt(document.getElementById('os-upd-concurrency').value, 10) || 3,
+    window_start_jst: document.getElementById('os-upd-win-start').value.trim(),
+    window_end_jst: document.getElementById('os-upd-win-end').value.trim(),
+  };
+  btn.disabled = true;
+  statusEl.innerHTML = '';
+  try {
+    const res = await fetch('/api/v1/os-updates/settings', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, '設定の保存に失敗しました'))}</div>`;
+      return;
+    }
+    statusEl.innerHTML = '<div class="alert alert-ok">OS Update 設定を保存しました。</div>';
+    await loadOsUpdateSettings();
+  } catch (_) {
+    statusEl.innerHTML = '<div class="alert alert-error">通信エラーが発生しました。</div>';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+loadOsUpdateSettings();
+{% endif %}
+</script>
+{% endblock %}

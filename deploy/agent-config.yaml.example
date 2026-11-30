@@ -1,0 +1,66 @@
+# Connection mode:
+# - "direct"  (default): Agent listens on `listen` and accepts connections from management server.
+# - "reverse": Agent listens on NO local port and keeps an outbound WebSocket tunnel to `server_url`.
+mode: "direct"
+
+# Required when mode == "reverse":
+# server_url: "https://hostops.example.com"
+# host_id: "REPLACE_WITH_HOST_ID"
+# proxy_url: "http://proxy.example.local:8080"   # Optional HTTP/HTTPS proxy (or use HTTPS_PROXY env)
+# server_tls_verify: true
+# reconnect_initial_sec: 1
+# reconnect_max_sec: 30
+
+# Used when mode == "direct":
+listen: "127.0.0.1:9094"       # Change to "0.0.0.0:9094" when managed by a remote HostOps server
+api_token: "REPLACE_WITH_GENERATED_TOKEN"
+allowed_ips:
+  - "127.0.0.1/32"
+  - "::1/128"
+  # - "192.168.1.10/32"        # Management server IP
+
+tls:
+  enabled: false               # Set true on remote hosts
+  auto_self_signed: true
+  cert_file: "/etc/hostops-agent/cert.pem"
+  key_file: "/etc/hostops-agent/key.pem"
+
+sbom:
+  scan_paths:
+    - "/home"
+    - "/opt"
+    - "/srv"
+    - "/var/www"
+  max_depth: 5
+
+logs:
+  enable_journald: true
+  allowed_paths:
+    - "/var/log/*.log"
+    - "/var/log/syslog"
+    - "/var/log/auth.log"
+    - "/var/log/nginx/*.log"
+
+console:
+  enabled: true
+  shell: "/bin/bash"
+  user: "ubuntu"
+  # allowed_users: ["ubuntu"]
+  idle_timeout_minutes: 30
+  max_sessions: 4
+
+# Optional memory protection & /dev/shm offload settings:
+# memory:
+#   go_mem_limit_mb: 64
+#   gogc: 50
+#   oom_score_adj: -500
+#   shm_dir: "/dev/shm/hostops-agent"
+#   shm_spill_threshold_kb: 64
+#   shm_max_mb: 32
+
+# Optional rescue watchdog settings (in-process self-rescue + systemd SD_NOTIFY):
+# watchdog:
+#   enabled: true
+#   check_interval_sec: 15
+#   stall_timeout_sec: 180
+#   max_disconnected_minutes: 15   # Set 0 to disable disconnected-duration rescue

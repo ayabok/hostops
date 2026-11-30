@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Audit Logs - HostOps{% endblock %}
+{% block content %}
+<h1>Audit Logs</h1>
+<div class="card">
+  <table>
+    <thead>
+      <tr><th>Time (UTC)</th><th>User</th><th>Action</th><th>Host ID</th><th>Target</th><th>Detail</th><th>IP</th></tr>
+    </thead>
+    <tbody>
+      {% for a in logs %}
+      <tr>
+        <td class="mono" style="color:var(--muted);">{{ a.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</td>
+        <td>{{ a.username }}</td>
+        <td class="mono">{{ a.action }}</td>
+        <td class="mono">{{ a.host_id or '-' }}</td>
+        <td class="mono">{{ a.target }}</td>
+        <td class="mono" style="color:var(--muted);">{{ a.detail }}</td>
+        <td class="mono">{{ a.ip_address }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" style="color:var(--muted);">No audit records.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Login - HostOps{% endblock %}
+{% block content %}
+<div style="max-width: 380px; margin: clamp(24px, 10vh, 90px) auto; padding: 0 12px;">
+  <div class="card">
+    <h1 style="margin-bottom: 6px;">HostOps</h1>
+    <p style="color: var(--muted); margin-top: 0; margin-bottom: 18px;">SBOM &amp; Linux Host Operations Console</p>
+    {% if error %}
+    <div class="alert alert-error">ユーザー名またはパスワードが正しくありません。</div>
+    {% endif %}
+    {% if passkey_error %}
+    <div class="alert alert-error">Passkey ログインに失敗したか、認証セッションの有効期限が切れました。</div>
+    {% endif %}
+    <div id="passkey-alert" class="alert alert-error" style="display:none;"></div>
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ next_path or '/' }}">
+      <div class="field" style="margin-bottom: 12px;">
+        <label for="username">Username</label>
+        <input id="username" name="username" type="text" required autofocus>
+      </div>
+      <div class="field" style="margin-bottom: 18px;">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" required>
+      </div>
+      <button type="submit" class="btn btn-primary" style="width: 100%; justify-content: center;">Sign In</button>
+    </form>
+    <div style="display:flex; align-items:center; gap:10px; margin: 14px 0; color: var(--muted); font-size: 12px;">
+      <span style="flex:1; height:1px; background: var(--border);"></span>
+      <span>or</span>
+      <span style="flex:1; height:1px; background: var(--border);"></span>
+    </div>
+    <button id="passkey-login-btn" type="button" class="btn" style="width: 100%; justify-content: center;" onclick="startPasskeyLogin()">
+      Sign in with Passkey
+    </button>
+    <p style="color: var(--muted); font-size: 11px; margin: 8px 0 0; text-align: center;">
+      Passkey が有効なユーザーはパスワード認証後も Passkey 認証へリダイレクトされます。<br>
+      Callback: <span class="mono">{{ passkey_callback_url }}</span>
+    </p>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function startPasskeyLogin() {
+  const btn = document.getElementById('passkey-login-btn');
+  const alertEl = document.getElementById('passkey-alert');
+  alertEl.style.display = 'none';
+  btn.disabled = true;
+  try {
+    const username = document.getElementById('username').value.trim();
+    const res = await fetch('/api/v1/auth/passkey/login/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username, next: {{ (next_path or '/')|tojson }}}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.redirect_url) {
+      throw new Error(data.detail || 'Passkey ログインの開始に失敗しました');
+    }
+    window.location.href = data.redirect_url;
+  } catch (err) {
+    alertEl.textContent = err && err.message ? err.message : 'Passkey ログインを開始できませんでした';
+    alertEl.style.display = 'block';
+    btn.disabled = false;
+  }
+}
+</script>
+{% endblock %}

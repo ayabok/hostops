@@ -1,0 +1,299 @@
+{% extends "sp/base.html" %}
+{% block title %}Hosts - HostOps Mobile{% endblock %}
+{% block header_title %}<span id="sp-hosts-header-title">Hosts</span>{% endblock %}
+{% block pc_url %}/hosts{% endblock %}
+
+{% block content %}
+<div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+  <input id="sp-host-search" type="search" class="sp-input" style="flex:1;" placeholder="ホスト名・IP・OS で検索..." oninput="filterSpHosts()">
+  <button type="button" id="sp-hosts-refresh-btn" class="sp-btn sp-btn-sm" onclick="loadSpHosts({manual: true})">Refresh</button>
+</div>
+
+<div class="sp-chips" id="sp-status-chips">
+  <button type="button" class="sp-chip active" data-status="all" onclick="setStatusFilter('all', this)">All (-)</button>
+  <button type="button" class="sp-chip" data-status="offline" onclick="setStatusFilter('offline', this)">Offline (-)</button>
+  <button type="button" class="sp-chip" data-status="online" onclick="setStatusFilter('online', this)">Online (-)</button>
+</div>
+
+<div class="sp-chips" id="sp-group-chips" style="display:none;"></div>
+
+<div class="sp-row-between sp-muted" style="margin-bottom:8px;">
+  <span id="sp-hosts-count">Loading hosts...</span>
+  <span id="sp-hosts-updated" class="mono" style="font-size:11px;"></span>
+</div>
+
+<div id="sp-hosts-list">
+  <div class="sp-card sp-muted">読み込み中...</div>
+</div>
+<div id="sp-hosts-empty" class="sp-card sp-muted" style="display:none;">条件に一致するホストがありません。</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const SP_AUTO_REFRESH_MS = 15000;
+let currentStatusFilter = 'all';
+let currentGroupFilter = 'all';
+let _spHostsGen = 0;
+let _spHostsTimer = null;
+let _spHostsLoaded = false;
+
+function formatStatusDuration(sec) {
+  const total = Math.max(0, Math.floor(sec));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m`;
+  return `${secs}s`;
+}
+
+function formatDurationSince(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  return formatStatusDuration((Date.now() - ms) / 1000);
+}
+
+function fmtUtcDateTime(iso) {
+  if (!iso) return '';
+  return String(iso).replace('T', ' ').slice(0, 16) + ' UTC';
+}
+
+function refreshStatusDurations() {
+  const nowMs = Date.now();
+  document.querySelectorAll('[data-status-since]').forEach(el => {
+    const sinceMs = Date.parse(el.dataset.statusSince || '');
+    if (Number.isNaN(sinceMs)) return;
+    const prefix = el.dataset.statusPrefix || '';
+    el.textContent = prefix + formatStatusDuration((nowMs - sinceMs) / 1000);
+  });
+}
+
+function setStatusFilter(status, btn) {
+  currentStatusFilter = status;
+  document.querySelectorAll('#sp-status-chips .sp-chip').forEach(el => {
+    el.classList.toggle('active', el.dataset.status === status);
+  });
+  filterSpHosts();
+}
+
+function setGroupFilter(groupId, btn) {
+  currentGroupFilter = String(groupId);
+  document.querySelectorAll('#sp-group-chips .sp-chip').forEach(el => {
+    el.classList.toggle('active', el.dataset.group === currentGroupFilter);
+  });
+  filterSpHosts();
+}
+
+function filterSpHosts() {
+  const q = (document.getElementById('sp-host-search')?.value || '').trim().toLowerCase();
+  const items = document.querySelectorAll('.sp-host-item');
+  let visible = 0;
+  items.forEach(item => {
+    const st = item.dataset.status || '';
+    const groups = (item.dataset.groups || '').split(',').filter(Boolean);
+    const search = item.dataset.search || '';
+    const okStatus = currentStatusFilter === 'all' || st === currentStatusFilter;
+    const okGroup = currentGroupFilter === 'all' || groups.includes(currentGroupFilter);
+    const okQuery = !q || search.includes(q);
+    const show = okStatus && okGroup && okQuery;
+    item.style.display = show ? '' : 'none';
+    if (show) visible++;
+  });
+  const countEl = document.getElementById('sp-hosts-count');
+  if (countEl) countEl.textContent = `Showing ${visible} / ${items.length} hosts`;
+  const emptyEl = document.getElementById('sp-hosts-empty');
+  if (emptyEl) emptyEl.style.display = (items.length > 0 && visible === 0) ? '' : 'none';
+}
+
+function renderSpHostsData(data) {
+  const s = data.host_summary || {};
+  const hosts = data.hosts || [];
+  const groups = data.host_groups || [];
+
+  const titleEl = document.getElementById('sp-hosts-header-title');
+  if (titleEl) titleEl.textContent = `Hosts (${hosts.length})`;
+
+  const statusChips = document.getElementById('sp-status-chips');
+  if (statusChips) {
+    let html = `
+      <button type="button" class="sp-chip" data-status="all" onclick="setStatusFilter('all', this)">All (${s.total ?? hosts.length})</button>
+      <button type="button" class="sp-chip" data-status="offline" onclick="setStatusFilter('offline', this)">Offline (${s.offline ?? 0})</button>
+      <button type="button" class="sp-chip" data-status="online" onclick="setStatusFilter('online', this)">Online (${s.online ?? 0})</button>
+    `;
+    if ((s.pending || 0) > 0) {
+      html += `<button type="button" class="sp-chip" data-status="pending" onclick="setStatusFilter('pending', this)">Pending (${s.pending})</button>`;
+    }
+    statusChips.innerHTML = html;
+    statusChips.querySelectorAll('.sp-chip').forEach(el => {
+      el.classList.toggle('active', el.dataset.status === currentStatusFilter);
+    });
+  }
+
+  const groupChips = document.getElementById('sp-group-chips');
+  if (groupChips) {
+    if (groups.length > 0) {
+      let ghtml = `<button type="button" class="sp-chip" data-group="all" onclick="setGroupFilter('all', this)">All Groups</button>`;
+      ghtml += groups.map(g =>
+        `<button type="button" class="sp-chip" data-group="${escHtml(g.id)}" onclick="setGroupFilter('${escHtml(g.id)}', this)">${escHtml(g.name)} (${g.host_count})</button>`
+      ).join('');
+      groupChips.innerHTML = ghtml;
+      groupChips.style.display = '';
+      groupChips.querySelectorAll('.sp-chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.group === currentGroupFilter);
+      });
+    } else {
+      groupChips.style.display = 'none';
+    }
+  }
+
+  const listEl = document.getElementById('sp-hosts-list');
+  if (!listEl) return;
+
+  if (hosts.length === 0) {
+    listEl.innerHTML = '<div class="sp-card sp-muted">ホストが登録されていません。</div>';
+    filterSpHosts();
+    return;
+  }
+
+  const sorted = [...hosts].sort((a, b) => {
+    const rank = h => (h.status === 'offline' ? 0 : (h.status !== 'online' ? 1 : 2));
+    const r = rank(a) - rank(b);
+    if (r !== 0) return r;
+    return (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase());
+  });
+
+  listEl.innerHTML = sorted.map(h => {
+    const m = h.metric;
+    const cpuPct = (m && m.cpu_percent !== null && m.cpu_percent !== undefined) ? Number(m.cpu_percent) : null;
+    const memPct = (m && m.mem_percent !== null && m.mem_percent !== undefined) ? Number(m.mem_percent) : null;
+    const cveCnt = h.cve_count;
+    const gids = (h.groups || []).map(g => g.id);
+    const searchStr = `${h.name || ''} ${h.hostname || ''} ${h.endpoint_url || ''} ${h.last_connected_ip || ''} ${h.os_name || ''} ${h.os_version || ''}`.toLowerCase();
+    const cardStatus = h.card_status || 'pending';
+
+    const revBadge = h.connection_mode === 'reverse'
+      ? `<span class="sp-badge sp-badge-reverse">${h.tunnel_connected ? 'Tunnel' : 'Reverse'}</span>`
+      : '';
+    const durBadge = (h.status === 'online' || h.status === 'offline') && h.status_changed_at
+      ? `<span class="mono sp-status-duration sp-status-duration-${escHtml(h.status)}" data-status-since="${escHtml(h.status_changed_at)}" title="Since ${escHtml(fmtUtcDateTime(h.status_changed_at))}">${escHtml(formatDurationSince(h.status_changed_at))}</span>`
+      : '';
+    const subLine = h.connection_mode === 'reverse'
+      ? (h.hostname || ('reverse' + (h.last_connected_ip ? ` (${h.last_connected_ip})` : '')))
+      : (h.hostname || h.endpoint_url || '-');
+    const groupsHtml = (h.groups && h.groups.length)
+      ? `<div class="sp-row-wrap" style="margin-top:6px;">${h.groups.map(g => `<span class="sp-badge sp-badge-unknown" style="text-transform:none;">${escHtml(g.name)}</span>`).join('')}</div>`
+      : '';
+    const cpuCls = cpuPct !== null && cpuPct >= 85 ? 'danger' : (cpuPct !== null && cpuPct >= 65 ? 'warn' : 'ok');
+    const memCls = memPct !== null && memPct >= 90 ? 'danger' : (memPct !== null && memPct >= 75 ? 'warn' : 'ok');
+    const cveHtml = (cveCnt === null || cveCnt === undefined)
+      ? `<span class="mono">CVEs: <strong style="color:var(--muted);">...</strong></span>`
+      : `<span class="mono">CVEs: <strong style="color:${cveCnt > 0 ? '#fca5a5' : 'var(--text)'};">${cveCnt}</strong></span>`;
+
+    return `<a href="/sp/hosts/${encodeURIComponent(h.id)}" class="sp-host-card sp-host-item" data-status="${escHtml(cardStatus)}" data-groups="${escHtml(gids.join(','))}" data-search="${escHtml(searchStr)}">
+      <div class="sp-row-between">
+        <span class="sp-host-name">${escHtml(h.name)}</span>
+        <div class="sp-row-wrap">
+          ${revBadge}
+          <span class="sp-badge sp-badge-${escHtml(h.status)}">${escHtml(h.status)}</span>
+          ${durBadge}
+        </div>
+      </div>
+      <div class="sp-muted mono" style="margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(subLine)}</div>
+      ${groupsHtml}
+      <div class="sp-meter-grid">
+        <div>
+          <div class="sp-meter-label"><span>CPU</span><span class="mono">${cpuPct !== null ? cpuPct.toFixed(1) + '%' : '-'}</span></div>
+          <div class="sp-meter-track"><div class="sp-meter-fill ${cpuCls}" style="width:${Math.min(cpuPct || 0, 100)}%;"></div></div>
+        </div>
+        <div>
+          <div class="sp-meter-label"><span>Memory</span><span class="mono">${memPct !== null ? Math.round(memPct) + '%' : '-'}</span></div>
+          <div class="sp-meter-track"><div class="sp-meter-fill ${memCls}" style="width:${Math.min(memPct || 0, 100)}%;"></div></div>
+        </div>
+      </div>
+      <div class="sp-row-between sp-muted" style="margin-top:8px;">
+        <span>${escHtml(h.os_name)} ${escHtml(h.os_version)} <span class="mono">${escHtml(h.arch)}</span></span>
+        ${cveHtml}
+      </div>
+    </a>`;
+  }).join('');
+
+  filterSpHosts();
+  refreshStatusDurations();
+  const updEl = document.getElementById('sp-hosts-updated');
+  if (updEl) updEl.textContent = new Date().toLocaleTimeString();
+}
+
+async function loadSpHosts({progressive = false, manual = false} = {}) {
+  const gen = ++_spHostsGen;
+  const btn = document.getElementById('sp-hosts-refresh-btn');
+  if (manual && btn) btn.disabled = true;
+
+  try {
+    if (progressive) {
+      let fullApplied = false;
+      const fastP = fetch('/api/v1/hosts/overview?include_cve=false')
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && gen === _spHostsGen && !fullApplied) {
+            _spHostsLoaded = true;
+            renderSpHostsData(data);
+          }
+        })
+        .catch(() => {});
+      const fullP = fetch('/api/v1/hosts/overview?include_cve=true')
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(data => {
+          if (gen === _spHostsGen) {
+            fullApplied = true;
+            _spHostsLoaded = true;
+            renderSpHostsData(data);
+          }
+        });
+      await Promise.all([fastP, fullP]);
+    } else {
+      const res = await fetch('/api/v1/hosts/overview?include_cve=true');
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (gen === _spHostsGen) {
+        _spHostsLoaded = true;
+        renderSpHostsData(data);
+      }
+    }
+  } catch (_) {
+    if (gen === _spHostsGen && !_spHostsLoaded) {
+      const listEl = document.getElementById('sp-hosts-list');
+      if (listEl) listEl.innerHTML = '<div class="sp-card sp-muted">ホスト一覧の読み込みに失敗しました。</div>';
+    }
+  } finally {
+    if (manual && btn) btn.disabled = false;
+  }
+}
+
+function startSpHostsAutoRefresh() {
+  stopSpHostsAutoRefresh();
+  _spHostsTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') loadSpHosts({progressive: false});
+  }, SP_AUTO_REFRESH_MS);
+}
+
+function stopSpHostsAutoRefresh() {
+  if (_spHostsTimer) { clearInterval(_spHostsTimer); _spHostsTimer = null; }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    loadSpHosts({progressive: false});
+    startSpHostsAutoRefresh();
+  } else {
+    stopSpHostsAutoRefresh();
+  }
+});
+
+loadSpHosts({progressive: true});
+startSpHostsAutoRefresh();
+setInterval(refreshStatusDurations, 30000);
+</script>
+{% endblock %}

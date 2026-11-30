@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ 'Register Passkey' if mode == 'register' else 'Sign in with Passkey' }} - {{ rp_name }}</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #162032;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --ok: #22c55e;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 24px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      color: #f8fafc;
+    }
+    .subtitle {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+    .meta-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .meta-box div + div {
+      margin-top: 4px;
+    }
+    .meta-val {
+      color: var(--text);
+    }
+    .status {
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      margin-bottom: 16px;
+      font-size: 13px;
+    }
+    .status.ok {
+      border-color: var(--ok);
+      color: #86efac;
+    }
+    .status.error {
+      border-color: var(--danger);
+      color: #fca5a5;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 9px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover {
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0f172a;
+      font-weight: 600;
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      color: #0f172a;
+    }
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{{ rp_name }} Passkey</h1>
+    <p class="subtitle">
+      {% if mode == 'register' %}
+      新しい Passkey（生体認証・セキュリティキー）を登録します。
+      {% else %}
+      登録済みの Passkey でサインインします。
+      {% endif %}
+    </p>
+
+    <div class="meta-box">
+      <div>RP ID: <span class="mono meta-val">{{ rp_id }}</span></div>
+      <div id="meta-detail" style="display:none;"></div>
+    </div>
+
+    {% if not token_valid %}
+    <div class="status error">{{ error_message or 'セッションが無効または期限切れです。元の画面からやり直してください。' }}</div>
+    {% if return_url %}
+    <div class="actions">
+      <a class="btn" href="{{ return_url }}">Return to HostOps</a>
+    </div>
+    {% endif %}
+    {% else %}
+    <div id="status-box" class="status">Passkey ダイアログを準備しています...</div>
+    <div class="actions">
+      <button id="ceremony-btn" type="button" class="btn btn-primary" onclick="runCeremony()">
+        {% if mode == 'register' %}Register Passkey{% else %}Continue with Passkey{% endif %}
+      </button>
+      {% if return_url %}
+      <a class="btn" href="{{ return_url }}">Cancel &amp; Return</a>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+
+  {% if token_valid %}
+  <script>
+    const MODE = {{ mode | tojson }};
+    const TOKEN = {{ token | tojson }};
+    let inFlight = false;
+
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    function setStatus(msg, cls) {
+      const el = document.getElementById('status-box');
+      el.textContent = msg;
+      el.className = 'status' + (cls ? ' ' + cls : '');
+    }
+
+    function setMetaDetail(text) {
+      const el = document.getElementById('meta-detail');
+      if (!text) return;
+      el.textContent = text;
+      el.style.display = 'block';
+    }
+
+    function b64urlToBuf(str) {
+      const pad = '='.repeat((4 - (str.length % 4)) % 4);
+      const b64 = (str + pad).replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    }
+
+    function bufToB64url(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    async function runCeremony() {
+      if (inFlight) return;
+      const btn = document.getElementById('ceremony-btn');
+
+      if (!window.PublicKeyCredential || !navigator.credentials) {
+        setStatus('このブラウザは WebAuthn / Passkey に対応していないか、安全なコンテキスト（HTTPS）ではありません。', 'error');
+        btn.disabled = true;
+        return;
+      }
+
+      inFlight = true;
+      btn.disabled = true;
+      try {
+        if (MODE === 'register') {
+          setStatus('登録オプションを取得しています...');
+          const optRes = await fetch('/api/v1/auth/passkey/register/options', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({token: TOKEN}),
+          });
+          const optData = await optRes.json().catch(() => ({}));
+          if (!optRes.ok) {
+            throw new Error(optData.detail || '登録オプションの取得に失敗しました');
+          }
+          setMetaDetail(`User: ${optData.username} / Name: ${optData.passkey_name}`);
+
+          const pk = optData.options;
+          pk.challenge = b64urlToBuf(pk.challenge);
+          pk.user.id = b64urlToBuf(pk.user.id);
+          if (Array.isArray(pk.excludeCredentials)) {
+            pk.excludeCredentials = pk.excludeCredentials.map(c => ({
+              ...c,
+              id: b64urlToBuf(c.id),
+            }));
+          }
+
+          setStatus('端末の指示に従って Passkey を作成してください...');
+          const cred = await navigator.credentials.create({publicKey: pk});
+          if (!cred) throw new Error('Passkey 作成がキャンセルされました');
+
+          const transports = typeof cred.response.getTransports === 'function'
+            ? cred.response.getTransports()
+            : [];
+          const credentialPayload = {
+            id: cred.id,
+            rawId: bufToB64url(cred.rawId),
+            type: cred.type,
+            response: {
+              clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+              attestationObject: bufToB64url(cred.response.attestationObject),
+              transports,
+            },
+          };
+          if (cred.authenticatorAttachment) {
+            credentialPayload.authenticatorAttachment = cred.authenticatorAttachment;
+          }
+
+          setStatus('Passkey を検証・保存しています...');
+          const verRes = await fetch('/api/v1/auth/passkey/register/verify', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({token: TOKEN, credential: credentialPayload}),
+          });
+          const verData = await verRes.json().catch(() => ({}));
+          if (!verRes.ok) {
+            throw new Error(verData.detail || 'Passkey 登録の検証に失敗しました');
+          }
+
+          setStatus('登録が完了しました。管理画面へ戻ります...', 'ok');
+          window.location.href = verData.redirect_url;
+        } else {
+          setStatus('認証オプションを取得しています...');
+          const optRes = await fetch('/api/v1/auth/passkey/login/options', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({token: TOKEN}),
+          });
+          const optData = await optRes.json().catch(() => ({}));
+          if (!optRes.ok) {
+            throw new Error(optData.detail || '認証オプションの取得に失敗しました');
+          }
+
+          const pk = optData.options;
+          pk.challenge = b64urlToBuf(pk.challenge);
+          if (Array.isArray(pk.allowCredentials)) {
+            pk.allowCredentials = pk.allowCredentials.map(c => ({
+              ...c,
+              id: b64urlToBuf(c.id),
+            }));
+          }
+
+          setStatus('Passkey で認証してください...');
+          const cred = await navigator.credentials.get({publicKey: pk});
+          if (!cred) throw new Error('Passkey 認証がキャンセルされました');
+
+          const credentialPayload = {
+            id: cred.id,
+            rawId: bufToB64url(cred.rawId),
+            type: cred.type,
+            response: {
+              clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+              authenticatorData: bufToB64url(cred.response.authenticatorData),
+              signature: bufToB64url(cred.response.signature),
+              userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null,
+            },
+          };
+          if (cred.authenticatorAttachment) {
+            credentialPayload.authenticatorAttachment = cred.authenticatorAttachment;
+          }
+
+          setStatus('認証を検証しています...');
+          const verRes = await fetch('/api/v1/auth/passkey/login/verify', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({token: TOKEN, credential: credentialPayload}),
+          });
+          const verData = await verRes.json().catch(() => ({}));
+          if (!verRes.ok) {
+            throw new Error(verData.detail || 'Passkey 認証に失敗しました');
+          }
+
+          setStatus('認証成功。HostOps へ戻ります...', 'ok');
+          window.location.href = verData.redirect_url;
+        }
+      } catch (err) {
+        const msg = err && err.name === 'NotAllowedError'
+          ? 'ブラウザの操作確認が必要か、処理がキャンセルされました。「Continue」ボタンを押して再試行してください。'
+          : (err && err.message ? err.message : 'Passkey 処理中にエラーが発生しました');
+        setStatus(msg, 'error');
+        btn.disabled = false;
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      runCeremony();
+    });
+  </script>
+  {% endif %}
+</body>
+</html>

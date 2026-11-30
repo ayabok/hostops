@@ -1,0 +1,1740 @@
+{% extends "base.html" %}
+{% block title %}ASM Tickets - HostOps{% endblock %}
+{% block content %}
+<div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:16px;">
+  <div>
+    <h1 style="margin:0;">ASM Portal 脆弱性通知・チケット管理</h1>
+    <div style="color:var(--muted); font-size:13px; margin-top:2px;">
+      国家サイバー統括室 ASM Portal の検知事項に対し、{{ settings.asm_scanner_host or '設定されたスキャナーホスト' }} からのポート/SSL調査・担当者紐づけ・案内文案作成・対応ステータス管理を一元化します。
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; align-items:center;">
+    <span id="asm-scanner-pill" class="badge badge-unknown">Scanner: loading...</span>
+    <button type="button" class="btn btn-sm" onclick="refreshAllAsm()">Refresh</button>
+  </div>
+</div>
+
+<div id="asm-global-msg"></div>
+
+<div class="grid grid-4" style="margin-bottom:16px;">
+  <div class="card" style="cursor:pointer;" onclick="jumpTicketsWithStatus('investigating')">
+    <div class="stat-label">調査開始 (ASM Portal)</div>
+    <div class="stat-value" id="kpi-investigating" style="color:#fbbf24;">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;">未連絡・調査中</div>
+  </div>
+  <div class="card" style="cursor:pointer;" onclick="jumpTicketsWithStatus('notified')">
+    <div class="stat-label">連絡済み</div>
+    <div class="stat-value" id="kpi-notified" style="color:#7dd3fc;">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;">担当者からの返信待ち</div>
+  </div>
+  <div class="card" style="cursor:pointer;" onclick="jumpTicketsWithStatus('replied')">
+    <div class="stat-label">返信あり</div>
+    <div class="stat-value" id="kpi-replied" style="color:#d8b4fe;">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;">対応状況確認・再確認</div>
+  </div>
+  <div class="card" style="cursor:pointer;" onclick="jumpTicketsWithStatus('resolved')">
+    <div class="stat-label">解決 (ASM Portal)</div>
+    <div class="stat-value" id="kpi-resolved" style="color:#4ade80;">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;">クローズ済み</div>
+  </div>
+</div>
+
+<div class="asm-tabs" role="tablist">
+  <button type="button" class="asm-tab-btn active" data-tab="scan" onclick="switchAsmTab('scan')">1. ポート・バナー調査</button>
+  <button type="button" class="asm-tab-btn" data-tab="contacts" onclick="switchAsmTab('contacts')">2. IP・担当者管理 (N:1)</button>
+  <button type="button" class="asm-tab-btn" data-tab="compose" onclick="switchAsmTab('compose')">3. 案内文案・テンプレート</button>
+  <button type="button" class="asm-tab-btn" data-tab="tickets" onclick="switchAsmTab('tickets')">4. チケット・ステータス管理</button>
+</div>
+
+<!-- ==================== 画面1: ポート・バナー調査 ==================== -->
+<section id="panel-scan" class="asm-panel active">
+  <div class="card" style="margin-bottom:16px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+      <h2 style="margin:0;">バナー &amp; SSL 証明書スキャン</h2>
+      <div class="mono" style="font-size:12px; color:var(--muted);" id="scan-scanner-detail">
+        既定スキャン元: {{ settings.asm_scanner_host or '未設定' }}
+      </div>
+    </div>
+    <div id="scan-msg"></div>
+    <form onsubmit="return runBannerScan(event)">
+      <div class="form-row" style="display:flex; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
+        <div class="field" style="flex:1; min-width:220px;">
+          <label for="scan-ip">対象 IP アドレス</label>
+          <input id="scan-ip" list="asm-ip-datalist" placeholder="例: 203.0.113.10" required maxlength="64">
+          <datalist id="asm-ip-datalist"></datalist>
+        </div>
+        <div class="field" style="flex:1; min-width:220px;">
+          <label for="scan-scanner">スキャン実行元エージェント</label>
+          <select id="scan-scanner"></select>
+        </div>
+        <div class="field" style="width:140px;">
+          <label for="scan-timeout">タイムアウト (秒)</label>
+          <input id="scan-timeout" type="number" min="1" max="10" value="{{ settings.asm_scan_timeout_sec }}">
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:10px;">
+        <label>カテゴリ別プリセット追加（クリックでタグを追加）</label>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:4px;">
+          {% for p in presets %}
+          <button type="button" class="btn btn-sm" onclick='addPresetPorts({{ p.ports | tojson }})'>+ {{ p.label }}</button>
+          {% endfor %}
+          <button type="button" class="btn btn-sm btn-danger" onclick="clearPortTags()">タグを全削除</button>
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:12px;">
+        <label for="port-tag-input">調査ポート（<span class="mono">443/tcp</span> や <span class="mono">53/udp</span> 形式で入力し Enter / カンマで確定）</label>
+        <div class="tag-input-box" id="port-tag-box" onclick="document.getElementById('port-tag-input').focus()">
+          <span id="port-tags-container" style="display:contents;"></span>
+          <input id="port-tag-input" placeholder="443/tcp, 25/tcp, 53/udp ..." autocomplete="off">
+        </div>
+        <div style="font-size:11px; color:var(--muted); margin-top:4px;">
+          Web(SSL証明書), Mail(25/465/587/110/995/143/993), DNS(53/udp,tcp), SMB(445/139), Redis(6379), RDBMS(3306/5432/1433/1521) 等に対応（最大 {{ settings.asm_scan_max_ports }} 件）
+        </div>
+      </div>
+
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        {% if user.role in ('admin', 'operator') %}
+        <button type="submit" id="btn-run-scan" class="btn btn-primary">スキャン実行</button>
+        {% else %}
+        <span style="color:var(--muted); font-size:12px;">閲覧権限のためスキャンは実行できません</span>
+        {% endif %}
+      </div>
+    </form>
+  </div>
+
+  <div id="scan-result-card" class="card" style="display:none; margin-bottom:16px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+      <div>
+        <h2 style="margin:0;" id="scan-result-title">スキャン結果</h2>
+        <div class="mono" style="font-size:12px; color:var(--muted);" id="scan-result-meta"></div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        {% if user.role in ('admin', 'operator') %}
+        <button type="button" class="btn btn-sm btn-primary" onclick="createTicketFromCurrentScan()">この結果でチケット作成 (画面4)</button>
+        {% endif %}
+        <button type="button" class="btn btn-sm" onclick="composeFromCurrentScan()">案内文案を作成 (画面3)</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:100px;">Port</th>
+            <th style="width:90px;">Status</th>
+            <th style="width:110px;">Service</th>
+            <th>Banner / SSL Certificate</th>
+            <th style="width:80px;">Latency</th>
+          </tr>
+        </thead>
+        <tbody id="scan-results-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <h2 style="margin:0;">最近のスキャン履歴</h2>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <input id="scan-history-filter" placeholder="IP で絞り込み" style="width:180px;" oninput="renderScanHistory()">
+      </div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>日時</th>
+            <th>対象 IP</th>
+            <th>スキャナー</th>
+            <th>対象ポート</th>
+            <th>状態 / 開放数</th>
+            <th>実行者</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="scan-history-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 画面2: IP・担当者管理 ==================== -->
+<section id="panel-contacts" class="asm-panel">
+  <div id="contacts-msg"></div>
+  <div class="grid grid-2" style="align-items:start;">
+    <!-- 担当者マスタ -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+        <h2 style="margin:0;">担当者一覧・登録</h2>
+        <button type="button" class="btn btn-sm" onclick="resetContactForm()">新規入力</button>
+      </div>
+      {% if user.role in ('admin', 'operator') %}
+      <form id="contact-form" onsubmit="return submitContactForm(event)" style="margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border);">
+        <input type="hidden" id="c-edit-id" value="">
+        <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <div class="field" style="flex:1; min-width:150px;">
+            <label for="c-name">担当者名 *</label>
+            <input id="c-name" required maxlength="128" placeholder="山田 太郎">
+          </div>
+          <div class="field" style="flex:1; min-width:150px;">
+            <label for="c-org">所属 / チーム</label>
+            <input id="c-org" maxlength="255" placeholder="情報システム部">
+          </div>
+        </div>
+        <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <div class="field" style="width:130px;">
+            <label for="c-method">連絡手段 *</label>
+            <select id="c-method">
+              {% for mk, ml in contact_methods.items() %}
+              <option value="{{ mk }}">{{ ml }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field" style="flex:1; min-width:190px;">
+            <label for="c-value">連絡先 *</label>
+            <input id="c-value" required maxlength="255" placeholder="taro@example.jp / #sec-alert">
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:8px;">
+          <label for="c-notes">備考</label>
+          <input id="c-notes" maxlength="4000" placeholder="対応可能時間帯、CC先など">
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button type="submit" class="btn btn-primary btn-sm" id="c-submit-btn">担当者を保存</button>
+          <button type="button" class="btn btn-sm" onclick="resetContactForm()">キャンセル</button>
+        </div>
+      </form>
+      {% endif %}
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>担当者 / 所属</th>
+              <th>連絡手段・連絡先</th>
+              <th style="width:70px;">担当IP数</th>
+              <th style="width:120px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="contacts-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- IP - 担当者 N:1 紐づけ -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+        <h2 style="margin:0;">IP アドレス ↔ 担当者 (N:1 紐づけ)</h2>
+        <input id="ip-filter-input" placeholder="IP / ラベル / 担当者で検索" style="width:200px;" oninput="renderIpAssets()">
+      </div>
+      {% if user.role in ('admin', 'operator') %}
+      <form onsubmit="return submitIpAssetForm(event)" style="margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border);">
+        <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <div class="field" style="flex:1; min-width:150px;">
+            <label for="ip-addr-new">IP アドレス *</label>
+            <input id="ip-addr-new" required maxlength="64" placeholder="203.0.113.10">
+          </div>
+          <div class="field" style="flex:1; min-width:150px;">
+            <label for="ip-label-new">用途 / ホスト名ラベル</label>
+            <input id="ip-label-new" maxlength="255" placeholder="公開Webサーバ">
+          </div>
+          <div class="field" style="flex:1; min-width:180px;">
+            <label for="ip-contact-new">担当者（過去登録済みから選択）</label>
+            <select id="ip-contact-new"></select>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">IP アドレスを登録</button>
+      </form>
+
+      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; padding:8px; border-radius:6px; background:var(--surface-alt);">
+        <span style="font-size:12px; color:var(--muted);">選択した IP を一括で担当者に紐づけ:</span>
+        <select id="ip-bulk-contact" style="min-width:200px;"></select>
+        <button type="button" class="btn btn-sm" onclick="bulkAssignSelectedIps()">一括割当</button>
+      </div>
+      {% endif %}
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:28px;"><input type="checkbox" id="ip-check-all" onchange="toggleAllIpChecks(this.checked)"></th>
+              <th>IP アドレス / ラベル</th>
+              <th>担当者（ドロップダウンで変更可）</th>
+              <th style="width:140px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="ip-assets-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 画面3: 案内文案・テンプレート ==================== -->
+<section id="panel-compose" class="asm-panel">
+  <div id="compose-msg"></div>
+  <div class="grid grid-2" style="align-items:start;">
+    <!-- テンプレート管理 -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <h2 style="margin:0;">案内テンプレート管理</h2>
+        <button type="button" class="btn btn-sm" onclick="resetTemplateForm()">+ 新規テンプレート</button>
+      </div>
+      <div style="overflow-x:auto; margin-bottom:14px;">
+        <table>
+          <thead>
+            <tr>
+              <th>テンプレート名</th>
+              <th style="width:90px;">カテゴリ</th>
+              <th style="width:140px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="templates-tbody"></tbody>
+        </table>
+      </div>
+
+      {% if user.role in ('admin', 'operator') %}
+      <form id="template-form" onsubmit="return submitTemplateForm(event)" style="padding-top:12px; border-top:1px solid var(--border);">
+        <input type="hidden" id="t-edit-id" value="">
+        <h3 style="font-size:14px; margin-bottom:8px;" id="t-form-heading">テンプレート編集 / 新規作成</h3>
+        <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <div class="field" style="flex:2; min-width:180px;">
+            <label for="t-name">テンプレート名 *</label>
+            <input id="t-name" required maxlength="128" placeholder="例: 初回通知（脆弱性一般）">
+          </div>
+          <div class="field" style="flex:1; min-width:120px;">
+            <label for="t-category">カテゴリ</label>
+            <select id="t-category">
+              <option value="web">web</option>
+              <option value="mail">mail</option>
+              <option value="db">db</option>
+              <option value="general">general</option>
+              <option value="reminder">reminder</option>
+              <option value="resolved">resolved</option>
+            </select>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:8px;">
+          <label for="t-subject">件名テンプレート</label>
+          <input id="t-subject" maxlength="255" placeholder="[ASM通知 {{ticket_key}}] {{ip_address}} ...">
+        </div>
+        <div class="field" style="margin-bottom:6px;">
+          <label for="t-body">本文テンプレート *</label>
+          <textarea id="t-body" rows="8" required style="width:100%; font-family:var(--font-mono); font-size:12px;"></textarea>
+        </div>
+        <div style="margin-bottom:8px;">
+          <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">クリックで本文へプレースホルダを挿入:</div>
+          {% for ph in ['ticket_key','asm_portal_ref','ip_address','ip_label','severity','finding_summary','contact_name','contact_org','contact_method','contact_value','scanner_ip','scan_date','open_ports','scan_summary','ssl_summary','today'] %}
+          <span class="asm-placeholder-chip" onclick="insertPlaceholder('{{ '{{' + ph + '}}' }}')">{{ '{{' + ph + '}}' }}</span>
+          {% endfor %}
+        </div>
+        <label style="display:flex; align-items:center; gap:6px; font-size:12px; margin-bottom:10px;">
+          <input type="checkbox" id="t-default"> 既定テンプレートにする
+        </label>
+        <div style="display:flex; gap:8px;">
+          <button type="submit" class="btn btn-primary btn-sm">テンプレートを保存</button>
+          <button type="button" class="btn btn-sm" onclick="resetTemplateForm()">クリア</button>
+        </div>
+      </form>
+      {% endif %}
+    </div>
+
+    <!-- 文案ジェネレータ -->
+    <div class="card">
+      <h2 style="margin-bottom:10px;">案内文案の作成</h2>
+      <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+        <div class="field" style="flex:1; min-width:200px;">
+          <label for="comp-ticket">対象チケット（任意・選択で自動入力）</label>
+          <select id="comp-ticket" onchange="onComposeTicketChange()"></select>
+        </div>
+        <div class="field" style="flex:1; min-width:200px;">
+          <label for="comp-template">使用テンプレート</label>
+          <select id="comp-template" onchange="renderComposePreview()"></select>
+        </div>
+      </div>
+      <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+        <div class="field" style="flex:1; min-width:160px;">
+          <label for="comp-ip">対象 IP アドレス</label>
+          <select id="comp-ip" onchange="onComposeIpChange()"></select>
+        </div>
+        <div class="field" style="flex:1; min-width:160px;">
+          <label for="comp-contact">担当者</label>
+          <select id="comp-contact"></select>
+        </div>
+      </div>
+      <div class="form-row" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+        <div class="field" style="flex:1; min-width:200px;">
+          <label for="comp-scan">参照スキャン結果</label>
+          <select id="comp-scan"></select>
+        </div>
+        <div class="field" style="width:160px;">
+          <label for="comp-portal-ref">ASM Portal 番号</label>
+          <input id="comp-portal-ref" placeholder="例: ASM-12345">
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="comp-finding">検知内容（`{{ '{{finding_summary}}' }}` に反映）</label>
+        <textarea id="comp-finding" rows="2" placeholder="ASM Portal で検知された脆弱性の可能性を記入"></textarea>
+      </div>
+      <div style="margin-bottom:12px;">
+        <button type="button" class="btn btn-primary btn-sm" onclick="renderComposePreview()">テンプレートから文案を生成</button>
+      </div>
+
+      <div style="padding-top:10px; border-top:1px solid var(--border);">
+        <div class="field" style="margin-bottom:8px;">
+          <label for="comp-out-subject">件名（編集可）</label>
+          <input id="comp-out-subject">
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label for="comp-out-body">本文（編集可）</label>
+          <textarea id="comp-out-body" rows="13" style="width:100%; font-family:var(--font-mono); font-size:12px;"></textarea>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:8px;">
+          <button type="button" class="btn btn-sm" onclick="copyComposeDraft()">本文をコピー</button>
+          <button type="button" class="btn btn-sm" onclick="openComposeMailto()">メーラーで開く (mailto)</button>
+          {% if user.role in ('admin', 'operator') %}
+          <button type="button" class="btn btn-sm btn-primary" onclick="saveComposeToTicket(false)">チケットに下書き保存</button>
+          <button type="button" class="btn btn-sm btn-primary" onclick="saveComposeToTicket(true)">保存して「連絡」へ更新</button>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 画面4: チケット・ステータス管理 ==================== -->
+<section id="panel-tickets" class="asm-panel">
+  <div id="tickets-msg"></div>
+
+  {% if user.role in ('admin', 'operator') %}
+  <div id="ticket-create-card" class="card" style="display:none; margin-bottom:16px; border-color:var(--accent);">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <h2 style="margin:0;">新規 ASM チケット起票</h2>
+      <button type="button" class="btn btn-sm" onclick="toggleTicketCreateForm(false)">閉じる</button>
+    </div>
+    <form onsubmit="return submitTicketCreate(event)">
+      <div class="form-row" style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:8px;">
+        <div class="field" style="flex:1; min-width:170px;">
+          <label for="tk-new-ip">対象 IP アドレス *</label>
+          <input id="tk-new-ip" list="asm-ip-datalist" required maxlength="64" placeholder="203.0.113.10" oninput="autofillTicketContactFromIp()">
+        </div>
+        <div class="field" style="flex:2; min-width:240px;">
+          <label for="tk-new-title">チケット件名 *</label>
+          <input id="tk-new-title" required maxlength="255" placeholder="例: TLS 1.0 有効化および古い nginx の可能性">
+        </div>
+        <div class="field" style="width:140px;">
+          <label for="tk-new-severity">重要度</label>
+          <select id="tk-new-severity">
+            <option value="critical">CRITICAL</option>
+            <option value="high">HIGH</option>
+            <option value="medium" selected>MEDIUM</option>
+            <option value="low">LOW</option>
+            <option value="info">INFO</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row" style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:8px;">
+        <div class="field" style="flex:1; min-width:160px;">
+          <label for="tk-new-ref">ASM Portal 参照番号</label>
+          <input id="tk-new-ref" maxlength="128" placeholder="例: NCSC-ASM-2026-001">
+        </div>
+        <div class="field" style="flex:1; min-width:180px;">
+          <label for="tk-new-contact">担当者</label>
+          <select id="tk-new-contact"></select>
+        </div>
+        <div class="field" style="flex:1; min-width:180px;">
+          <label for="tk-new-scan">紐づけスキャン結果</label>
+          <select id="tk-new-scan"></select>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:8px;">
+        <label for="tk-new-finding">検知内容・脆弱性の可能性</label>
+        <textarea id="tk-new-finding" rows="3" placeholder="ASM Portal 上の検知概要や確認したい事項を記入"></textarea>
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="tk-new-note">初期メモ（任意）</label>
+        <input id="tk-new-note" maxlength="4000" placeholder="調査開始時の補足メモ">
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button type="submit" class="btn btn-primary btn-sm">チケット作成 (調査開始)</button>
+        <button type="button" class="btn btn-sm" onclick="toggleTicketCreateForm(false)">キャンセル</button>
+      </div>
+    </form>
+  </div>
+  {% endif %}
+
+  <div class="grid grid-2" style="align-items:start;">
+    <!-- チケット一覧 -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <h2 style="margin:0;">チケット一覧</h2>
+        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          <input id="tk-search" placeholder="検索 (番号/IP/件名/担当者)" style="width:190px;" oninput="loadTickets()">
+          {% if user.role in ('admin', 'operator') %}
+          <button type="button" class="btn btn-sm btn-primary" onclick="toggleTicketCreateForm(true)">+ 新規チケット</button>
+          {% endif %}
+        </div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;" id="tk-status-filters">
+        <button type="button" class="btn btn-sm btn-primary" data-status="" onclick="setTicketFilter('')">すべて</button>
+        <button type="button" class="btn btn-sm" data-status="investigating" onclick="setTicketFilter('investigating')">調査開始(ASM Portal)</button>
+        <button type="button" class="btn btn-sm" data-status="notified" onclick="setTicketFilter('notified')">連絡</button>
+        <button type="button" class="btn btn-sm" data-status="replied" onclick="setTicketFilter('replied')">返信あり</button>
+        <button type="button" class="btn btn-sm" data-status="resolved" onclick="setTicketFilter('resolved')">解決(ASM Portal)</button>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>チケット</th>
+              <th>ステータス</th>
+              <th>IP / 担当者</th>
+              <th>更新</th>
+            </tr>
+          </thead>
+          <tbody id="tickets-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- チケット詳細・ステータス・返信メモ -->
+    <div class="card" id="ticket-detail-card">
+      <div id="ticket-detail-empty" style="color:var(--muted); padding:24px 8px; text-align:center;">
+        左の一覧からチケットを選択すると、ステータス遷移・スキャン結果・返信内容メモの確認と記録が行えます。
+      </div>
+      <div id="ticket-detail-body" style="display:none;"></div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const CAN_WRITE = {{ 'true' if user.role in ('admin', 'operator') else 'false' }};
+const IS_ADMIN = {{ 'true' if user.role == 'admin' else 'false' }};
+const STATUS_ORDER = ['investigating', 'notified', 'replied', 'resolved'];
+const STATUS_LABELS = {{ status_labels | tojson }};
+const CONTACT_METHOD_LABELS = {{ contact_methods | tojson }};
+
+let state = {
+  scannerInfo: null,
+  contacts: [],
+  ipAssets: [],
+  scans: [],
+  templates: [],
+  tickets: [],
+  selectedTicketId: null,
+  selectedTicketDetail: null,
+  currentScan: null,
+  portTags: ['80/tcp', '443/tcp'],
+  ticketStatusFilter: '',
+};
+
+function showAlert(containerId, msg, isError = false) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!msg) { el.innerHTML = ''; return; }
+  el.innerHTML = `<div class="alert ${isError ? 'alert-error' : 'alert-ok'}" style="margin-bottom:12px;">${escHtml(msg)}</div>`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso.endsWith('Z') ? iso : iso + 'Z');
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('ja-JP', { hour12: false });
+}
+
+function switchAsmTab(tab) {
+  document.querySelectorAll('.asm-tab-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  });
+  document.querySelectorAll('.asm-panel').forEach(p => {
+    p.classList.toggle('active', p.id === 'panel-' + tab);
+  });
+  if (window.location.hash !== '#' + tab) {
+    history.replaceState(null, '', '#' + tab);
+  }
+}
+
+function jumpTicketsWithStatus(st) {
+  switchAsmTab('tickets');
+  setTicketFilter(st);
+}
+
+// ---------- Initial Data Loading ----------
+
+async function apiJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(formatApiError(data, `HTTP ${res.status}`));
+  }
+  return data;
+}
+
+async function refreshAllAsm() {
+  try {
+    const [scannerInfo, contacts, ipAssets, scans, templates] = await Promise.all([
+      apiJson('/api/v1/asm/scanner-info'),
+      apiJson('/api/v1/asm/contacts'),
+      apiJson('/api/v1/asm/ip-assets'),
+      apiJson('/api/v1/asm/scans?limit=50'),
+      apiJson('/api/v1/asm/templates'),
+    ]);
+    state.scannerInfo = scannerInfo;
+    state.contacts = contacts;
+    state.ipAssets = ipAssets;
+    state.scans = scans;
+    state.templates = templates;
+    renderScannerInfo();
+    renderContacts();
+    renderIpAssets();
+    renderScanHistory();
+    renderTemplates();
+    populateSelectors();
+    await loadTickets();
+  } catch (err) {
+    showAlert('asm-global-msg', '読み込みエラー: ' + err.message, true);
+  }
+}
+
+function renderScannerInfo() {
+  const info = state.scannerInfo;
+  if (!info) return;
+  const pill = document.getElementById('asm-scanner-pill');
+  const detail = document.getElementById('scan-scanner-detail');
+  const sel = document.getElementById('scan-scanner');
+  const def = info.default_scanner;
+
+  if (def) {
+    const online = def.status === 'online' && (def.connection_mode !== 'reverse' || def.tunnel_connected);
+    pill.className = 'badge ' + (online ? 'badge-online' : 'badge-offline');
+    pill.textContent = `Scanner: ${def.name} (${def.ip || info.configured_target})`;
+    detail.textContent = `既定スキャン元: ${def.name} (${def.ip || info.configured_target}) / ${def.connection_mode} / ${online ? '接続中' : '未接続'}`;
+  } else {
+    pill.className = 'badge badge-offline';
+    pill.textContent = `Scanner未検出: ${info.configured_target}`;
+    detail.textContent = `設定スキャン元 (${info.configured_target}) が見つかりません`;
+  }
+
+  const prev = sel.value;
+  sel.innerHTML = '';
+  for (const h of info.scanners) {
+    const opt = document.createElement('option');
+    opt.value = h.id;
+    const online = h.status === 'online' && (h.connection_mode !== 'reverse' || h.tunnel_connected);
+    opt.textContent = `${h.name}${h.ip ? ' (' + h.ip + ')' : ''} [${online ? 'online' : h.status}]${h.is_default ? ' ★既定' : ''}`;
+    if (h.is_default && !prev) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  if (prev) sel.value = prev;
+}
+
+function populateSelectors() {
+  // Datalist of IPs
+  const dl = document.getElementById('asm-ip-datalist');
+  dl.innerHTML = state.ipAssets.map(a => `<option value="${escHtml(a.ip_address)}">${escHtml(a.label || '')}</option>`).join('');
+
+  // Contact dropdowns
+  const contactOptions = ['<option value="">(未割当)</option>'].concat(
+    state.contacts.map(c => `<option value="${escHtml(c.id)}">${escHtml(c.name)}${c.organization ? ' / ' + escHtml(c.organization) : ''} (${escHtml(CONTACT_METHOD_LABELS[c.contact_method] || c.contact_method)}: ${escHtml(c.contact_value)})</option>`)
+  ).join('');
+
+  for (const id of ['ip-contact-new', 'ip-bulk-contact', 'comp-contact', 'tk-new-contact']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const prev = el.value;
+    el.innerHTML = contactOptions;
+    if (prev) el.value = prev;
+  }
+
+  // Compose IP dropdown
+  const compIp = document.getElementById('comp-ip');
+  const prevIp = compIp.value;
+  compIp.innerHTML = '<option value="">(IP を選択)</option>' +
+    state.ipAssets.map(a => `<option value="${escHtml(a.ip_address)}">${escHtml(a.ip_address)}${a.label ? ' - ' + escHtml(a.label) : ''}</option>`).join('');
+  if (prevIp) compIp.value = prevIp;
+
+  // Scan dropdowns
+  const scanOptions = ['<option value="">(なし / 最新自動)</option>'].concat(
+    state.scans.map(s => `<option value="${escHtml(s.id)}">${escHtml(s.ip_address)} | ${escHtml((s.port_specs || []).join(','))} | ${escHtml(fmtTime(s.scanned_at))}</option>`)
+  ).join('');
+  for (const id of ['comp-scan', 'tk-new-scan']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const prev = el.value;
+    el.innerHTML = scanOptions;
+    if (prev) el.value = prev;
+  }
+
+  // Compose Template dropdown
+  const compTmpl = document.getElementById('comp-template');
+  const prevTmpl = compTmpl.value;
+  compTmpl.innerHTML = state.templates.map(t => `<option value="${escHtml(t.id)}">${escHtml(t.name)} [${escHtml(t.category)}]</option>`).join('');
+  if (prevTmpl) {
+    compTmpl.value = prevTmpl;
+  } else {
+    const defT = state.templates.find(t => t.is_default);
+    if (defT) compTmpl.value = defT.id;
+  }
+}
+
+// ---------- Screen 1: Port Tags & Banner Scan ----------
+
+function renderPortTags() {
+  const container = document.getElementById('port-tags-container');
+  container.innerHTML = state.portTags.map((tag, idx) => `
+    <span class="port-tag">
+      <span>${escHtml(tag)}</span>
+      <button type="button" aria-label="削除" onclick="removePortTag(${idx})">&times;</button>
+    </span>
+  `).join('');
+}
+
+function normalizePortTag(raw) {
+  const m = String(raw || '').trim().toLowerCase().match(/^(\d{1,5})\s*\/\s*(tcp|udp)$/);
+  if (!m) return null;
+  const p = Number(m[1]);
+  if (p < 1 || p > 65535) return null;
+  return `${p}/${m[2]}`;
+}
+
+function addPortTag(raw) {
+  const norm = normalizePortTag(raw);
+  if (!norm) return false;
+  if (!state.portTags.includes(norm)) {
+    state.portTags.push(norm);
+    renderPortTags();
+  }
+  return true;
+}
+
+function removePortTag(idx) {
+  state.portTags.splice(idx, 1);
+  renderPortTags();
+}
+
+function addPresetPorts(ports) {
+  for (const p of ports) addPortTag(p);
+}
+
+function clearPortTags() {
+  state.portTags = [];
+  renderPortTags();
+}
+
+(function initTagInput() {
+  const input = document.getElementById('port-tag-input');
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ',' || ev.key === ' ') {
+      const val = input.value.trim().replace(/,+$/, '');
+      if (val) {
+        ev.preventDefault();
+        let okAll = true;
+        for (const tok of val.split(/[\s,]+/).filter(Boolean)) {
+          if (!addPortTag(tok)) okAll = false;
+        }
+        if (okAll) {
+          input.value = '';
+          showAlert('scan-msg', '');
+        } else {
+          showAlert('scan-msg', 'ポートは "443/tcp" または "53/udp" の形式で指定してください。', true);
+        }
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+      }
+    } else if (ev.key === 'Backspace' && input.value === '' && state.portTags.length > 0) {
+      state.portTags.pop();
+      renderPortTags();
+    }
+  });
+  input.addEventListener('blur', () => {
+    const val = input.value.trim();
+    if (val) {
+      let okAll = true;
+      for (const tok of val.split(/[\s,]+/).filter(Boolean)) {
+        if (!addPortTag(tok)) okAll = false;
+      }
+      if (okAll) input.value = '';
+    }
+  });
+  renderPortTags();
+})();
+
+async function runBannerScan(ev) {
+  ev.preventDefault();
+  const input = document.getElementById('port-tag-input');
+  if (input.value.trim()) {
+    for (const tok of input.value.trim().split(/[\s,]+/).filter(Boolean)) {
+      if (!addPortTag(tok)) {
+        showAlert('scan-msg', `ポート形式が不正です: ${tok}`, true);
+        return false;
+      }
+    }
+    input.value = '';
+  }
+  if (state.portTags.length === 0) {
+    showAlert('scan-msg', 'ポートを1つ以上指定してください。', true);
+    return false;
+  }
+
+  const btn = document.getElementById('btn-run-scan');
+  const ip = document.getElementById('scan-ip').value.trim();
+  const scannerHostId = document.getElementById('scan-scanner').value || null;
+  const timeoutSec = Number(document.getElementById('scan-timeout').value) || 5;
+
+  if (btn) { btn.disabled = true; btn.textContent = 'スキャン中...'; }
+  showAlert('scan-msg', '');
+  try {
+    const run = await apiJson('/api/v1/asm/scans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ip_address: ip,
+        port_specs: state.portTags,
+        scanner_host_id: scannerHostId,
+        timeout_sec: timeoutSec,
+      }),
+    });
+    state.currentScan = run;
+    renderScanResult(run);
+    await refreshAllAsm();
+    if (run.status === 'failed') {
+      showAlert('scan-msg', 'スキャンに失敗しました: ' + (run.error_message || 'unknown'), true);
+    } else {
+      showAlert('scan-msg', `${run.ip_address} のスキャンが完了しました (${run.duration_ms ?? '-'} ms)。`);
+    }
+  } catch (err) {
+    showAlert('scan-msg', 'スキャンエラー: ' + err.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'スキャン実行'; }
+  }
+  return false;
+}
+
+function renderScanResult(run) {
+  const card = document.getElementById('scan-result-card');
+  if (!run) { card.style.display = 'none'; return; }
+  card.style.display = 'block';
+  document.getElementById('scan-result-title').textContent = `スキャン結果: ${run.ip_address}`;
+  document.getElementById('scan-result-meta').textContent =
+    `スキャン元: ${run.scanner_host_name || '-'} (${run.scanner_ip || '-'}) | 実行日時: ${fmtTime(run.scanned_at)} | 所要時間: ${run.duration_ms ?? '-'} ms | Status: ${run.status}`;
+
+  const tbody = document.getElementById('scan-results-tbody');
+  if (run.status === 'failed' && (!run.results || run.results.length === 0)) {
+    tbody.innerHTML = `<tr><td colspan="5" style="color:#fca5a5;">${escHtml(run.error_message || 'Scan failed')}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = (run.results || []).map(r => {
+    const st = r.status || 'unknown';
+    const badgeCls = st === 'open' ? 'badge-online' : (st === 'closed' ? 'badge-skipped' : 'badge-offline');
+    let tlsHtml = '';
+    if (r.tls && r.tls.present) {
+      const t = r.tls;
+      const vBadge = t.verified
+        ? '<span class="badge badge-online">Verified</span>'
+        : `<span class="badge badge-pending">要確認: ${escHtml(t.verify_error || 'unverified')}</span>`;
+      const daysTxt = t.days_remaining !== null && t.days_remaining !== undefined ? `残 ${t.days_remaining} 日` : '';
+      tlsHtml = `
+        <div class="asm-cert-box">
+          <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:4px;">
+            <strong>SSL/TLS 証明書 (${escHtml(t.version || '')} / ${escHtml(t.cipher_suite || '')})</strong>
+            ${vBadge}
+          </div>
+          <div class="mono">CN: ${escHtml(t.subject_cn || '-')} | Issuer: ${escHtml(t.issuer || '-')}</div>
+          <div class="mono">有効期限: ${escHtml(t.not_before || '-')} 〜 ${escHtml(t.not_after || '-')} (${escHtml(daysTxt)})</div>
+          <div class="mono">SANs: ${escHtml((t.sans || []).join(', ') || '-')}</div>
+          <div class="mono" style="color:var(--muted);">SHA-256: ${escHtml(t.fingerprint_sha256 || '-')}</div>
+        </div>
+      `;
+    }
+    const errHtml = r.error ? `<div style="color:#fbbf24; font-size:12px;">${escHtml(r.error)}</div>` : '';
+    const bannerHtml = r.banner ? `<pre class="asm-banner-pre">${escHtml(r.banner)}</pre>` : '<span style="color:var(--muted);">-</span>';
+    return `
+      <tr>
+        <td class="mono"><strong>${escHtml(r.spec || (r.port + '/' + r.proto))}</strong><div style="font-size:11px; color:var(--muted);">${escHtml(r.category || '')}</div></td>
+        <td><span class="badge ${badgeCls}">${escHtml(st)}</span></td>
+        <td class="mono">${escHtml(r.service || '-')}</td>
+        <td>${bannerHtml}${errHtml}${tlsHtml}</td>
+        <td class="mono">${r.latency_ms ?? '-'} ms</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderScanHistory() {
+  const kw = (document.getElementById('scan-history-filter')?.value || '').trim().toLowerCase();
+  const tbody = document.getElementById('scan-history-tbody');
+  const list = state.scans.filter(s => !kw || s.ip_address.toLowerCase().includes(kw));
+  if (list.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">スキャン履歴はありません</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map(s => {
+    const openCnt = (s.results || []).filter(r => r.status === 'open').length;
+    const totalCnt = (s.results || []).length || (s.port_specs || []).length;
+    const stBadge = s.status === 'completed' ? 'badge-online' : 'badge-offline';
+    return `
+      <tr>
+        <td class="mono">${escHtml(fmtTime(s.scanned_at))}</td>
+        <td class="mono"><strong>${escHtml(s.ip_address)}</strong></td>
+        <td class="mono">${escHtml(s.scanner_host_name || '-')} (${escHtml(s.scanner_ip || '-')})</td>
+        <td class="mono">${escHtml((s.port_specs || []).join(', '))}</td>
+        <td><span class="badge ${stBadge}">${escHtml(s.status)}</span> <span class="mono">${openCnt}/${totalCnt} open</span></td>
+        <td>${escHtml(s.created_by || '-')}</td>
+        <td><button type="button" class="btn btn-sm" onclick="viewScanById('${escHtml(s.id)}')">結果表示</button></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function viewScanById(scanId) {
+  const run = state.scans.find(s => s.id === scanId);
+  if (!run) return;
+  state.currentScan = run;
+  document.getElementById('scan-ip').value = run.ip_address;
+  if (run.port_specs && run.port_specs.length) {
+    state.portTags = [...run.port_specs];
+    renderPortTags();
+  }
+  renderScanResult(run);
+  switchAsmTab('scan');
+}
+
+function createTicketFromCurrentScan() {
+  if (!state.currentScan) return;
+  const run = state.currentScan;
+  switchAsmTab('tickets');
+  toggleTicketCreateForm(true);
+  document.getElementById('tk-new-ip').value = run.ip_address;
+  autofillTicketContactFromIp();
+  document.getElementById('tk-new-scan').value = run.id;
+  const openPorts = (run.results || []).filter(r => r.status === 'open').map(r => r.spec);
+  if (!document.getElementById('tk-new-title').value) {
+    document.getElementById('tk-new-title').value = `${run.ip_address} ASM 検知確認 (${openPorts.join(', ') || 'ポート確認'})`;
+  }
+}
+
+function composeFromCurrentScan() {
+  if (!state.currentScan) return;
+  const run = state.currentScan;
+  switchAsmTab('compose');
+  document.getElementById('comp-ip').value = run.ip_address;
+  onComposeIpChange();
+  document.getElementById('comp-scan').value = run.id;
+  renderComposePreview();
+}
+
+// ---------- Screen 2: Contacts & IP Assets (N:1) ----------
+
+function renderContacts() {
+  const tbody = document.getElementById('contacts-tbody');
+  if (state.contacts.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">担当者がまだ登録されていません</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.contacts.map(c => `
+    <tr>
+      <td>
+        <strong>${escHtml(c.name)}</strong>
+        ${c.organization ? `<div style="font-size:12px; color:var(--muted);">${escHtml(c.organization)}</div>` : ''}
+        ${c.notes ? `<div style="font-size:11px; color:var(--muted);">${escHtml(c.notes)}</div>` : ''}
+      </td>
+      <td>
+        <span class="badge badge-low">${escHtml(CONTACT_METHOD_LABELS[c.contact_method] || c.contact_method)}</span>
+        <div class="mono" style="margin-top:2px;">${escHtml(c.contact_value)}</div>
+      </td>
+      <td class="mono" title="${escHtml((c.ip_addresses || []).join(', '))}">${c.ip_count} IP</td>
+      <td>
+        <div style="display:flex; gap:4px; flex-wrap:wrap;">
+          ${CAN_WRITE ? `<button type="button" class="btn btn-sm" onclick="editContact('${escHtml(c.id)}')">編集</button>` : ''}
+          ${IS_ADMIN ? `<button type="button" class="btn btn-sm btn-danger" onclick="deleteContact('${escHtml(c.id)}')">削除</button>` : ''}
+        </div>
+      </td>
+    </tr>
+  `).join('');
+}
+
+function resetContactForm() {
+  const form = document.getElementById('contact-form');
+  if (form) form.reset();
+  const idEl = document.getElementById('c-edit-id');
+  if (idEl) idEl.value = '';
+  const btn = document.getElementById('c-submit-btn');
+  if (btn) btn.textContent = '担当者を保存';
+}
+
+function editContact(contactId) {
+  const c = state.contacts.find(x => x.id === contactId);
+  if (!c) return;
+  document.getElementById('c-edit-id').value = c.id;
+  document.getElementById('c-name').value = c.name;
+  document.getElementById('c-org').value = c.organization || '';
+  document.getElementById('c-method').value = c.contact_method;
+  document.getElementById('c-value').value = c.contact_value;
+  document.getElementById('c-notes').value = c.notes || '';
+  document.getElementById('c-submit-btn').textContent = '担当者を更新';
+}
+
+async function submitContactForm(ev) {
+  ev.preventDefault();
+  const editId = document.getElementById('c-edit-id').value;
+  const payload = {
+    name: document.getElementById('c-name').value.trim(),
+    organization: document.getElementById('c-org').value.trim(),
+    contact_method: document.getElementById('c-method').value,
+    contact_value: document.getElementById('c-value').value.trim(),
+    notes: document.getElementById('c-notes').value.trim(),
+  };
+  try {
+    if (editId) {
+      await apiJson(`/api/v1/asm/contacts/${encodeURIComponent(editId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      showAlert('contacts-msg', '担当者情報を更新しました。');
+    } else {
+      await apiJson('/api/v1/asm/contacts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      showAlert('contacts-msg', '担当者を登録しました。');
+    }
+    resetContactForm();
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('contacts-msg', err.message, true);
+  }
+  return false;
+}
+
+async function deleteContact(contactId) {
+  if (!confirm('この担当者を削除しますか？（紐づく IP の担当者は未割当になります）')) return;
+  try {
+    await fetch(`/api/v1/asm/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE' }).then(async r => {
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        throw new Error(formatApiError(d, '削除に失敗しました'));
+      }
+    });
+    showAlert('contacts-msg', '担当者を削除しました。');
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('contacts-msg', err.message, true);
+  }
+}
+
+function renderIpAssets() {
+  const kw = (document.getElementById('ip-filter-input')?.value || '').trim().toLowerCase();
+  const tbody = document.getElementById('ip-assets-tbody');
+  const filtered = state.ipAssets.filter(a => {
+    if (!kw) return true;
+    return [a.ip_address, a.label, a.contact ? a.contact.name : '', a.contact ? a.contact.organization : '']
+      .join(' ').toLowerCase().includes(kw);
+  });
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">該当する IP アドレスがありません</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.map(a => {
+    const opts = ['<option value="">(未割当)</option>'].concat(
+      state.contacts.map(c => `<option value="${escHtml(c.id)}" ${a.contact_id === c.id ? 'selected' : ''}>${escHtml(c.name)}${c.organization ? ' / ' + escHtml(c.organization) : ''}</option>`)
+    ).join('');
+    const contactControl = CAN_WRITE
+      ? `<select onchange="assignIpContact('${escHtml(a.id)}', this.value)" style="width:100%;">${opts}</select>`
+      : (a.contact ? `${escHtml(a.contact.name)} (${escHtml(a.contact.contact_value)})` : '<span style="color:var(--muted);">未割当</span>');
+    return `
+      <tr>
+        <td><input type="checkbox" class="ip-row-check" value="${escHtml(a.id)}"></td>
+        <td>
+          <div class="mono"><strong>${escHtml(a.ip_address)}</strong></div>
+          <div style="font-size:12px; color:var(--muted);">${escHtml(a.label || '-')} | 未解決チケット: ${a.open_ticket_count}</div>
+        </td>
+        <td>${contactControl}</td>
+        <td>
+          <div style="display:flex; gap:4px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" onclick="quickScanIp('${escHtml(a.ip_address)}')">調査</button>
+            ${IS_ADMIN ? `<button type="button" class="btn btn-sm btn-danger" onclick="deleteIpAsset('${escHtml(a.id)}')">削除</button>` : ''}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function toggleAllIpChecks(checked) {
+  document.querySelectorAll('.ip-row-check').forEach(cb => { cb.checked = checked; });
+}
+
+async function submitIpAssetForm(ev) {
+  ev.preventDefault();
+  const payload = {
+    ip_address: document.getElementById('ip-addr-new').value.trim(),
+    label: document.getElementById('ip-label-new').value.trim(),
+    contact_id: document.getElementById('ip-contact-new').value || null,
+  };
+  try {
+    await apiJson('/api/v1/asm/ip-assets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    document.getElementById('ip-addr-new').value = '';
+    document.getElementById('ip-label-new').value = '';
+    showAlert('contacts-msg', 'IP アドレスを登録しました。');
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('contacts-msg', err.message, true);
+  }
+  return false;
+}
+
+async function assignIpContact(assetId, contactId) {
+  try {
+    await apiJson(`/api/v1/asm/ip-assets/${encodeURIComponent(assetId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contact_id: contactId || null }),
+    });
+    showAlert('contacts-msg', '担当者の紐づけを更新しました。');
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('contacts-msg', err.message, true);
+  }
+}
+
+async function bulkAssignSelectedIps() {
+  const ids = Array.from(document.querySelectorAll('.ip-row-check:checked')).map(el => el.value);
+  if (ids.length === 0) {
+    showAlert('contacts-msg', '一括割当する IP をチェックしてください。', true);
+    return;
+  }
+  const cid = document.getElementById('ip-bulk-contact').value || null;
+  try {
+    const res = await apiJson('/api/v1/asm/ip-assets/bulk-assign', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asset_ids: ids, contact_id: cid }),
+    });
+    showAlert('contacts-msg', `${res.updated} 件の IP に担当者を紐づけました。`);
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('contacts-msg', err.message, true);
+  }
+}
+
+async function deleteIpAsset(assetId) {
+  if (!confirm('この IP アドレス登録を削除しますか？')) return;
+  try {
+    await fetch(`/api/v1/asm/ip-assets/${encodeURIComponent(assetId)}`, { method: 'DELETE' }).then(async r => {
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        throw new Error(formatApiError(d, '削除に失敗しました'));
+      }
+    });
+    showAlert('contacts-msg', 'IP アドレスを削除しました。');
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('contacts-msg', err.message, true);
+  }
+}
+
+function quickScanIp(ipAddr) {
+  document.getElementById('scan-ip').value = ipAddr;
+  switchAsmTab('scan');
+}
+
+// ---------- Screen 3: Templates & Notification Composition ----------
+
+function renderTemplates() {
+  const tbody = document.getElementById('templates-tbody');
+  if (state.templates.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="3" style="color:var(--muted);">テンプレートがありません</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.templates.map(t => `
+    <tr>
+      <td>
+        <strong>${escHtml(t.name)}</strong>
+        ${t.is_default ? '<span class="badge badge-online" style="margin-left:4px;">既定</span>' : ''}
+        <div style="font-size:11px; color:var(--muted);">${escHtml(t.subject_template || '')}</div>
+      </td>
+      <td><span class="badge badge-low">${escHtml(t.category)}</span></td>
+      <td>
+        <div style="display:flex; gap:4px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" onclick="useTemplateInComposer('${escHtml(t.id)}')">使用</button>
+          ${CAN_WRITE ? `<button type="button" class="btn btn-sm" onclick="editTemplate('${escHtml(t.id)}')">編集</button>` : ''}
+          ${IS_ADMIN ? `<button type="button" class="btn btn-sm btn-danger" onclick="deleteTemplate('${escHtml(t.id)}')">削除</button>` : ''}
+        </div>
+      </td>
+    </tr>
+  `).join('');
+}
+
+function insertPlaceholder(token) {
+  const ta = document.getElementById('t-body');
+  if (!ta) return;
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? ta.value.length;
+  ta.value = ta.value.slice(0, start) + token + ta.value.slice(end);
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = start + token.length;
+}
+
+function resetTemplateForm() {
+  const form = document.getElementById('template-form');
+  if (form) form.reset();
+  const idEl = document.getElementById('t-edit-id');
+  if (idEl) idEl.value = '';
+  const h = document.getElementById('t-form-heading');
+  if (h) h.textContent = 'テンプレート新規作成';
+}
+
+function editTemplate(tid) {
+  const t = state.templates.find(x => x.id === tid);
+  if (!t) return;
+  document.getElementById('t-edit-id').value = t.id;
+  document.getElementById('t-name').value = t.name;
+  document.getElementById('t-category').value = t.category || 'general';
+  document.getElementById('t-subject').value = t.subject_template || '';
+  document.getElementById('t-body').value = t.body_template || '';
+  document.getElementById('t-default').checked = Boolean(t.is_default);
+  document.getElementById('t-form-heading').textContent = `編集中: ${t.name}`;
+}
+
+function useTemplateInComposer(tid) {
+  document.getElementById('comp-template').value = tid;
+  renderComposePreview();
+}
+
+async function submitTemplateForm(ev) {
+  ev.preventDefault();
+  const editId = document.getElementById('t-edit-id').value;
+  const payload = {
+    name: document.getElementById('t-name').value.trim(),
+    category: document.getElementById('t-category').value,
+    subject_template: document.getElementById('t-subject').value.trim(),
+    body_template: document.getElementById('t-body').value,
+    is_default: document.getElementById('t-default').checked,
+  };
+  try {
+    if (editId) {
+      await apiJson(`/api/v1/asm/templates/${encodeURIComponent(editId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      showAlert('compose-msg', 'テンプレートを更新しました。');
+    } else {
+      await apiJson('/api/v1/asm/templates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      showAlert('compose-msg', 'テンプレートを新規保存しました。');
+    }
+    resetTemplateForm();
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('compose-msg', err.message, true);
+  }
+  return false;
+}
+
+async function deleteTemplate(tid) {
+  if (!confirm('このテンプレートを削除しますか？')) return;
+  try {
+    await fetch(`/api/v1/asm/templates/${encodeURIComponent(tid)}`, { method: 'DELETE' }).then(async r => {
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        throw new Error(formatApiError(d, '削除に失敗しました'));
+      }
+    });
+    showAlert('compose-msg', 'テンプレートを削除しました。');
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('compose-msg', err.message, true);
+  }
+}
+
+function onComposeTicketChange() {
+  const tid = document.getElementById('comp-ticket').value;
+  const tk = state.tickets.find(x => x.id === tid);
+  if (!tk) return;
+  document.getElementById('comp-ip').value = tk.ip_address || '';
+  document.getElementById('comp-contact').value = tk.contact_id || '';
+  document.getElementById('comp-scan').value = tk.latest_scan_id || '';
+  document.getElementById('comp-portal-ref').value = tk.asm_portal_ref || '';
+  document.getElementById('comp-finding').value = tk.finding_summary || '';
+  renderComposePreview();
+}
+
+function onComposeIpChange() {
+  const ip = document.getElementById('comp-ip').value;
+  const asset = state.ipAssets.find(a => a.ip_address === ip);
+  if (asset && asset.contact_id) {
+    document.getElementById('comp-contact').value = asset.contact_id;
+  }
+  const latestScan = state.scans.find(s => s.ip_address === ip && s.status === 'completed');
+  if (latestScan) {
+    document.getElementById('comp-scan').value = latestScan.id;
+  }
+}
+
+async function renderComposePreview() {
+  const templateId = document.getElementById('comp-template').value;
+  if (!templateId) return;
+  try {
+    const res = await apiJson('/api/v1/asm/templates/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        template_id: templateId,
+        ticket_id: document.getElementById('comp-ticket').value || null,
+        ip_address: document.getElementById('comp-ip').value || null,
+        contact_id: document.getElementById('comp-contact').value || null,
+        scan_id: document.getElementById('comp-scan').value || null,
+        asm_portal_ref: document.getElementById('comp-portal-ref').value || null,
+        finding_summary: document.getElementById('comp-finding').value || null,
+      }),
+    });
+    document.getElementById('comp-out-subject').value = res.subject || '';
+    document.getElementById('comp-out-body').value = res.body || '';
+  } catch (err) {
+    showAlert('compose-msg', '生成エラー: ' + err.message, true);
+  }
+}
+
+async function copyComposeDraft() {
+  const subj = document.getElementById('comp-out-subject').value;
+  const body = document.getElementById('comp-out-body').value;
+  const text = subj ? `件名: ${subj}\n\n${body}` : body;
+  try {
+    await navigator.clipboard.writeText(text);
+    showAlert('compose-msg', '案内文案をクリップボードにコピーしました。');
+  } catch {
+    showAlert('compose-msg', 'クリップボードへのコピーに失敗しました。手動で選択してコピーしてください。', true);
+  }
+}
+
+function openComposeMailto() {
+  const cid = document.getElementById('comp-contact').value;
+  const c = state.contacts.find(x => x.id === cid);
+  const to = (c && c.contact_method === 'email') ? c.contact_value : '';
+  const subj = document.getElementById('comp-out-subject').value;
+  const body = document.getElementById('comp-out-body').value;
+  const url = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`;
+  window.location.href = url;
+}
+
+async function saveComposeToTicket(markNotified) {
+  const ticketId = document.getElementById('comp-ticket').value;
+  if (!ticketId) {
+    showAlert('compose-msg', '保存先のチケットを選択してください（未起票の場合は画面4または画面1から作成できます）。', true);
+    return;
+  }
+  const subj = document.getElementById('comp-out-subject').value;
+  const body = document.getElementById('comp-out-body').value;
+  const tmplId = document.getElementById('comp-template').value || null;
+  try {
+    await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        last_template_id: tmplId,
+        draft_subject: subj,
+        draft_body: body,
+        contact_id: document.getElementById('comp-contact').value || null,
+        latest_scan_id: document.getElementById('comp-scan').value || null,
+      }),
+    });
+    if (markNotified) {
+      await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: 'notified',
+          note_type: 'status_change',
+          note_content: `案内文案を保存し連絡ステータスへ更新（件名: ${subj || '-'}）`,
+        }),
+      });
+    }
+    showAlert('compose-msg', markNotified ? '案内文案を保存し、ステータスを「連絡」へ更新しました。' : 'チケットに下書きを保存しました。');
+    state.selectedTicketId = ticketId;
+    await loadTickets();
+  } catch (err) {
+    showAlert('compose-msg', err.message, true);
+  }
+}
+
+// ---------- Screen 4: Tickets, Status Stepper & Reply Notes ----------
+
+function setTicketFilter(st) {
+  state.ticketStatusFilter = st;
+  document.querySelectorAll('#tk-status-filters button').forEach(b => {
+    const active = (b.dataset.status || '') === st;
+    b.classList.toggle('btn-primary', active);
+  });
+  loadTickets();
+}
+
+async function loadTickets() {
+  const kw = (document.getElementById('tk-search')?.value || '').trim();
+  const params = new URLSearchParams();
+  if (state.ticketStatusFilter) params.set('status', state.ticketStatusFilter);
+  if (kw) params.set('q', kw);
+
+  const data = await apiJson('/api/v1/asm/tickets?' + params.toString());
+  state.tickets = data.items || [];
+
+  document.getElementById('kpi-investigating').textContent = data.summary.investigating;
+  document.getElementById('kpi-notified').textContent = data.summary.notified;
+  document.getElementById('kpi-replied').textContent = data.summary.replied;
+  document.getElementById('kpi-resolved').textContent = data.summary.resolved;
+
+  // Update ticket dropdown in Screen 3 composer
+  const compTk = document.getElementById('comp-ticket');
+  const prevTk = compTk.value;
+  compTk.innerHTML = '<option value="">(チケット未指定 / IP直接指定)</option>' +
+    state.tickets.map(t => `<option value="${escHtml(t.id)}">${escHtml(t.ticket_key)} | ${escHtml(t.ip_address)} | ${escHtml(t.title)}</option>`).join('');
+  if (prevTk) compTk.value = prevTk;
+
+  renderTicketsTable();
+  if (state.selectedTicketId) {
+    await selectTicket(state.selectedTicketId, false);
+  }
+}
+
+function renderTicketsTable() {
+  const tbody = document.getElementById('tickets-tbody');
+  if (state.tickets.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">該当するチケットがありません</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.tickets.map(t => {
+    const isSel = t.id === state.selectedTicketId;
+    const sevCls = `badge-${t.severity}`;
+    const stCls = `badge-asm-${t.status}`;
+    const contactTxt = t.contact ? `${t.contact.name} (${t.contact.contact_value})` : '担当者未設定';
+    return `
+      <tr onclick="selectTicket('${escHtml(t.id)}', true)" style="cursor:pointer; ${isSel ? 'background:rgba(56,189,248,0.08);' : ''}">
+        <td>
+          <div class="mono"><strong>${escHtml(t.ticket_key)}</strong> <span class="badge ${sevCls}">${escHtml(t.severity)}</span></div>
+          <div style="font-weight:600; margin-top:2px;">${escHtml(t.title)}</div>
+          ${t.asm_portal_ref ? `<div class="mono" style="font-size:11px; color:var(--muted);">ASM Ref: ${escHtml(t.asm_portal_ref)}</div>` : ''}
+        </td>
+        <td><span class="badge ${stCls}">${escHtml(t.status_label)}</span></td>
+        <td>
+          <div class="mono">${escHtml(t.ip_address)}</div>
+          <div style="font-size:12px; color:var(--muted);">${escHtml(contactTxt)}</div>
+        </td>
+        <td class="mono" style="font-size:11px;">
+          ${escHtml(fmtTime(t.updated_at))}
+          <div style="color:var(--muted);">メモ ${t.note_count}件</div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function toggleTicketCreateForm(show) {
+  const el = document.getElementById('ticket-create-card');
+  if (el) el.style.display = show ? 'block' : 'none';
+}
+
+function autofillTicketContactFromIp() {
+  const ip = document.getElementById('tk-new-ip').value.trim();
+  const asset = state.ipAssets.find(a => a.ip_address === ip);
+  if (asset && asset.contact_id) {
+    document.getElementById('tk-new-contact').value = asset.contact_id;
+  }
+  const latestScan = state.scans.find(s => s.ip_address === ip && s.status === 'completed');
+  if (latestScan) {
+    document.getElementById('tk-new-scan').value = latestScan.id;
+  }
+}
+
+async function submitTicketCreate(ev) {
+  ev.preventDefault();
+  const payload = {
+    ip_address: document.getElementById('tk-new-ip').value.trim(),
+    title: document.getElementById('tk-new-title').value.trim(),
+    severity: document.getElementById('tk-new-severity').value,
+    asm_portal_ref: document.getElementById('tk-new-ref').value.trim(),
+    contact_id: document.getElementById('tk-new-contact').value || null,
+    latest_scan_id: document.getElementById('tk-new-scan').value || null,
+    finding_summary: document.getElementById('tk-new-finding').value.trim(),
+    initial_note: document.getElementById('tk-new-note').value.trim(),
+  };
+  try {
+    const detail = await apiJson('/api/v1/asm/tickets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    toggleTicketCreateForm(false);
+    document.getElementById('tk-new-title').value = '';
+    document.getElementById('tk-new-finding').value = '';
+    document.getElementById('tk-new-note').value = '';
+    state.selectedTicketId = detail.id;
+    showAlert('tickets-msg', `チケット ${detail.ticket_key} を作成しました。`);
+    await refreshAllAsm();
+  } catch (err) {
+    showAlert('tickets-msg', err.message, true);
+  }
+  return false;
+}
+
+async function selectTicket(ticketId, rerenderTable = true) {
+  state.selectedTicketId = ticketId;
+  if (rerenderTable) renderTicketsTable();
+  try {
+    const detail = await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}`);
+    state.selectedTicketDetail = detail;
+    renderTicketDetail(detail);
+  } catch (err) {
+    document.getElementById('ticket-detail-empty').style.display = 'block';
+    document.getElementById('ticket-detail-body').style.display = 'none';
+  }
+}
+
+function renderTicketDetail(t) {
+  document.getElementById('ticket-detail-empty').style.display = 'none';
+  const body = document.getElementById('ticket-detail-body');
+  body.style.display = 'block';
+
+  const curIdx = STATUS_ORDER.indexOf(t.status);
+  const stepTimes = {
+    investigating: fmtTime(t.created_at),
+    notified: fmtTime(t.notified_at),
+    replied: fmtTime(t.replied_at),
+    resolved: fmtTime(t.resolved_at),
+  };
+
+  const stepperHtml = STATUS_ORDER.map((st, idx) => {
+    const reached = idx <= curIdx;
+    const isCur = idx === curIdx;
+    const btn = (CAN_WRITE && !isCur)
+      ? `<button type="button" class="btn btn-sm" style="margin-top:6px; width:100%; justify-content:center;" onclick="changeTicketStatus('${escHtml(t.id)}', '${st}')">この段階へ変更</button>`
+      : '';
+    return `
+      <div class="asm-step ${reached ? 'reached' : ''} ${isCur ? 'current' : ''}">
+        <div class="asm-step-title">${idx + 1}. ${escHtml(STATUS_LABELS[st])}</div>
+        <div class="asm-step-time">${escHtml(stepTimes[st])}</div>
+        ${btn}
+      </div>
+    `;
+  }).join('');
+
+  const contactOpts = ['<option value="">(未割当)</option>'].concat(
+    state.contacts.map(c => `<option value="${escHtml(c.id)}" ${t.contact_id === c.id ? 'selected' : ''}>${escHtml(c.name)} (${escHtml(c.contact_value)})</option>`)
+  ).join('');
+
+  const scanBlock = t.latest_scan
+    ? `<div class="asm-cert-box">
+         <div><strong>最新スキャン:</strong> <span class="mono">${escHtml(fmtTime(t.latest_scan.scanned_at))}</span> (元: ${escHtml(t.latest_scan.scanner_ip)})</div>
+         <div class="mono" style="margin-top:4px;">開放: ${escHtml((t.latest_scan.results || []).filter(r => r.status === 'open').map(r => r.spec).join(', ') || 'なし')}</div>
+         <button type="button" class="btn btn-sm" style="margin-top:6px;" onclick="viewScanById('${escHtml(t.latest_scan.id)}')">スキャン詳細を見る</button>
+       </div>`
+    : `<div style="font-size:12px; color:var(--muted);">紐づいたスキャン結果はありません。</div>`;
+
+  const draftBlock = (t.draft_subject || t.draft_body)
+    ? `<details style="margin-top:10px;">
+         <summary style="cursor:pointer; font-weight:600; font-size:13px;">保存済みの案内文案 (${escHtml(t.draft_subject || '件名なし')})</summary>
+         <pre class="asm-banner-pre" style="margin-top:6px; padding:8px; background:#0b1220; border:1px solid var(--border); border-radius:6px;">${escHtml(t.draft_body || '')}</pre>
+       </details>`
+    : '';
+
+  const notesHtml = (t.notes || []).length === 0
+    ? '<div style="color:var(--muted); font-size:12px;">まだメモ・履歴はありません。</div>'
+    : (t.notes || []).map(n => {
+        const typeLabel = n.note_type === 'reply' ? '返信内容' : (n.note_type === 'memo' ? '対応メモ' : 'ステータス変更');
+        const delBtn = IS_ADMIN
+          ? `<button type="button" class="btn btn-sm btn-danger" onclick="deleteTicketNote('${escHtml(t.id)}', ${n.id})">削除</button>`
+          : '';
+        return `
+          <div class="asm-note-item note-${escHtml(n.note_type)}">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+              <div>
+                <span class="badge badge-unknown">${escHtml(typeLabel)}</span>
+                <span class="mono" style="font-size:11px; color:var(--muted); margin-left:6px;">${escHtml(n.author || '-')} @ ${escHtml(fmtTime(n.created_at))}</span>
+              </div>
+              ${delBtn}
+            </div>
+            <div style="white-space:pre-wrap; font-size:13px;">${escHtml(n.content)}</div>
+          </div>
+        `;
+      }).join('');
+
+  body.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:8px;">
+      <div>
+        <div class="mono" style="font-size:12px; color:var(--muted);">${escHtml(t.ticket_key)} | ASM Ref: ${escHtml(t.asm_portal_ref || '-')}</div>
+        <h2 style="margin:2px 0 4px;">${escHtml(t.title)}</h2>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="openTicketInScanner('${escHtml(t.ip_address)}')">再スキャン (画面1)</button>
+        <button type="button" class="btn btn-sm btn-primary" onclick="openTicketInComposer('${escHtml(t.id)}')">案内文案作成 (画面3)</button>
+        ${IS_ADMIN ? `<button type="button" class="btn btn-sm btn-danger" onclick="deleteTicket('${escHtml(t.id)}')">削除</button>` : ''}
+      </div>
+    </div>
+
+    <div class="asm-stepper">${stepperHtml}</div>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:10px; margin-bottom:10px;">
+      <div>
+        <div class="stat-label">対象 IP アドレス</div>
+        <div class="mono" style="font-size:14px; font-weight:600;">${escHtml(t.ip_address)}</div>
+        <div style="font-size:12px; color:var(--muted);">${escHtml(t.ip_label || '')}</div>
+      </div>
+      <div>
+        <div class="stat-label">担当者</div>
+        ${CAN_WRITE
+          ? `<select onchange="updateTicketContact('${escHtml(t.id)}', this.value)" style="width:100%; margin-top:2px;">${contactOpts}</select>`
+          : `<div>${t.contact ? escHtml(t.contact.name + ' (' + t.contact.contact_value + ')') : '未割当'}</div>`
+        }
+      </div>
+    </div>
+
+    <div style="margin-bottom:10px;">
+      <div class="stat-label">検知内容・脆弱性の可能性</div>
+      <div style="white-space:pre-wrap; font-size:13px; margin-top:4px; padding:8px; background:#0b1220; border:1px solid var(--border); border-radius:6px;">${escHtml(t.finding_summary || '(記載なし)')}</div>
+    </div>
+
+    ${scanBlock}
+    ${draftBlock}
+
+    <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
+      <h3 style="font-size:14px; margin-bottom:8px;">返信内容メモ・対応履歴</h3>
+      ${CAN_WRITE ? `
+      <form onsubmit="return submitTicketNote(event, '${escHtml(t.id)}')" style="margin-bottom:12px;">
+        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:6px;">
+          <select id="tk-note-type" onchange="onNoteTypeChange()" style="width:180px;">
+            <option value="reply">返信内容メモ</option>
+            <option value="memo">対応メモ</option>
+          </select>
+          <label style="display:flex; align-items:center; gap:6px; font-size:12px;">
+            <input type="checkbox" id="tk-note-mark-replied" checked>
+            追記時にステータスを「返信あり」へ更新
+          </label>
+        </div>
+        <textarea id="tk-note-content" rows="3" required placeholder="担当者からの返信内容や対応状況をメモ..." style="width:100%; margin-bottom:6px;"></textarea>
+        <button type="submit" class="btn btn-primary btn-sm">メモを追記</button>
+      </form>` : ''}
+      <div>${notesHtml}</div>
+    </div>
+  `;
+}
+
+function onNoteTypeChange() {
+  const t = document.getElementById('tk-note-type').value;
+  const cb = document.getElementById('tk-note-mark-replied');
+  if (cb) cb.checked = (t === 'reply');
+}
+
+async function changeTicketStatus(ticketId, newStatus) {
+  try {
+    await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: newStatus }),
+    });
+    showAlert('tickets-msg', `ステータスを「${STATUS_LABELS[newStatus] || newStatus}」へ更新しました。`);
+    await loadTickets();
+  } catch (err) {
+    showAlert('tickets-msg', err.message, true);
+  }
+}
+
+async function updateTicketContact(ticketId, contactId) {
+  try {
+    await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contact_id: contactId || null }),
+    });
+    showAlert('tickets-msg', 'チケットの担当者を更新しました。');
+    await loadTickets();
+  } catch (err) {
+    showAlert('tickets-msg', err.message, true);
+  }
+}
+
+async function submitTicketNote(ev, ticketId) {
+  ev.preventDefault();
+  const noteType = document.getElementById('tk-note-type').value;
+  const content = document.getElementById('tk-note-content').value.trim();
+  const markReplied = Boolean(document.getElementById('tk-note-mark-replied')?.checked);
+  if (!content) return false;
+  try {
+    await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        note_type: noteType,
+        content: content,
+        update_status_replied: markReplied,
+      }),
+    });
+    showAlert('tickets-msg', 'メモを追記しました。');
+    await loadTickets();
+  } catch (err) {
+    showAlert('tickets-msg', err.message, true);
+  }
+  return false;
+}
+
+async function deleteTicketNote(ticketId, noteId) {
+  if (!confirm('このメモを削除しますか？')) return;
+  try {
+    await apiJson(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}/notes/${noteId}`, { method: 'DELETE' });
+    showAlert('tickets-msg', 'メモを削除しました。');
+    await loadTickets();
+  } catch (err) {
+    showAlert('tickets-msg', err.message, true);
+  }
+}
+
+async function deleteTicket(ticketId) {
+  if (!confirm('このチケットを削除しますか？')) return;
+  try {
+    await fetch(`/api/v1/asm/tickets/${encodeURIComponent(ticketId)}`, { method: 'DELETE' }).then(async r => {
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        throw new Error(formatApiError(d, '削除に失敗しました'));
+      }
+    });
+    state.selectedTicketId = null;
+    state.selectedTicketDetail = null;
+    document.getElementById('ticket-detail-empty').style.display = 'block';
+    document.getElementById('ticket-detail-body').style.display = 'none';
+    showAlert('tickets-msg', 'チケットを削除しました。');
+    await loadTickets();
+  } catch (err) {
+    showAlert('tickets-msg', err.message, true);
+  }
+}
+
+function openTicketInScanner(ipAddr) {
+  document.getElementById('scan-ip').value = ipAddr;
+  switchAsmTab('scan');
+}
+
+function openTicketInComposer(ticketId) {
+  switchAsmTab('compose');
+  document.getElementById('comp-ticket').value = ticketId;
+  onComposeTicketChange();
+}
+
+(function initAsmPage() {
+  const hash = (window.location.hash || '').replace('#', '');
+  if (['scan', 'contacts', 'compose', 'tickets'].includes(hash)) {
+    switchAsmTab(hash);
+  }
+  refreshAllAsm();
+})();
+</script>
+{% endblock %}

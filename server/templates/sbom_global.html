@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}Global SBOM Search - HostOps{% endblock %}
+{% block content %}
+<h1>Global SBOM &amp; Vulnerability Search</h1>
+<div class="card" style="margin-bottom:16px;">
+  <form class="form-row" onsubmit="searchGlobal(event)" style="margin-bottom:0;">
+    <div class="field" style="flex:2; min-width:220px;">
+      <label>Package Name / PURL / Version</label>
+      <input id="g-q" placeholder="openssl, fastapi, pkg:pypi/...">
+    </div>
+    <div class="field">
+      <label>Host</label>
+      <select id="g-host">
+        <option value="">All Hosts</option>
+        {% for h in hosts %}
+        <option value="{{ h.id }}">{{ h.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label>Type</label>
+      <select id="g-type">
+        <option value="">All Types</option>
+        <option value="deb">deb</option>
+        <option value="rpm">rpm</option>
+        <option value="apk">apk</option>
+        <option value="pypi">pypi</option>
+        <option value="npm">npm</option>
+        <option value="golang">golang</option>
+        <option value="cargo">cargo</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Scope</label>
+      <select id="g-scope">
+        <option value="">All (Host + Containers)</option>
+        <option value="host">Host only</option>
+        <option value="container">Containers only</option>
+      </select>
+    </div>
+    <div class="field" style="min-width:160px;">
+      <label>Container</label>
+      <input id="g-container" placeholder="container name / image...">
+    </div>
+    <div class="field" style="min-width:190px;">
+      <label>Vulnerability Status</label>
+      <select id="g-vuln-status" onchange="searchGlobal()">
+        <option value="">All Packages</option>
+        <option value="vulnerable">Vulnerable (All)</option>
+        <option value="fix_available">Fix Available (修正提供済)</option>
+        <option value="no_fix">No Fix Yet (修正提供前)</option>
+      </select>
+    </div>
+    <button type="submit" class="btn btn-primary">Search</button>
+  </form>
+</div>
+
+<div class="card">
+  <div id="g-count" style="color:var(--muted); margin-bottom:8px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">Loading...</div>
+  <table>
+    <thead>
+      <tr><th>Host</th><th>Target</th><th>Name</th><th>Version</th><th>Type</th><th>PURL / Location</th><th>Fix Available (修正提供済)</th><th>No Fix Yet (修正提供前)</th></tr>
+    </thead>
+    <tbody id="g-tbody"></tbody>
+  </table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function _isVulnFixAvailable(v) {
+  if (typeof v.fix_available === 'boolean') return v.fix_available;
+  return !!(v.fixed_version && String(v.fixed_version).trim());
+}
+
+async function searchGlobal(ev) {
+  if (ev) ev.preventDefault();
+  const vStatus = document.getElementById('g-vuln-status')?.value || '';
+  const params = new URLSearchParams({
+    q: document.getElementById('g-q').value,
+    host_id: document.getElementById('g-host').value,
+    pkg_type: document.getElementById('g-type').value,
+    scope: document.getElementById('g-scope').value,
+    container: document.getElementById('g-container').value,
+    vulnerable_only: vStatus === 'vulnerable' ? 'true' : 'false',
+    fix_status: (vStatus === 'fix_available' || vStatus === 'no_fix') ? vStatus : '',
+    limit: '300'
+  });
+  const res = await fetch('/api/v1/sbom/search?' + params.toString());
+  const rows = await res.json();
+  let totalFixAvail = 0;
+  let totalNoFix = 0;
+  rows.forEach(r => {
+    const vulns = r.vulnerabilities || [];
+    totalFixAvail += (typeof r.fix_available_vuln_count === 'number')
+      ? r.fix_available_vuln_count
+      : vulns.filter(_isVulnFixAvailable).length;
+    totalNoFix += (typeof r.no_fix_vuln_count === 'number')
+      ? r.no_fix_vuln_count
+      : vulns.filter(v => !_isVulnFixAvailable(v)).length;
+  });
+  document.getElementById('g-count').innerHTML =
+    `<span>${rows.length} components shown</span>` +
+    `<span class="badge badge-fix-available">Fix Available: ${totalFixAvail}</span>` +
+    `<span class="badge badge-no-fix">No Fix Yet: ${totalNoFix}</span>`;
+  document.getElementById('g-tbody').innerHTML = rows.map(r => {
+    const vulns = r.vulnerabilities || [];
+    const fixAvailVulns = vulns.filter(_isVulnFixAvailable);
+    const noFixVulns = vulns.filter(v => !_isVulnFixAvailable(v));
+    const fixHtml = fixAvailVulns.map(v =>
+      `<span class="badge badge-${(v.severity||'unknown').toLowerCase()}" title="${escHtml(v.summary)}">${escHtml(v.id)} (${escHtml(v.severity)}) &rarr; ${escHtml(v.fixed_version)}</span>`
+    ).join('');
+    const noFixHtml = noFixVulns.map(v =>
+      `<span class="badge badge-${(v.severity||'unknown').toLowerCase()} badge-vuln-nofix" title="${escHtml(v.summary)}">${escHtml(v.id)} (${escHtml(v.severity)})</span>`
+    ).join('');
+    const targetBadge = r.scope === 'container'
+      ? `<span class="badge badge-pending" title="${escHtml(r.container_image || '')}">🐳 ${escHtml(r.container_name || r.container_id || 'container')}</span>`
+      : `<span class="badge badge-unknown">Host</span>`;
+    const srcHint = (r.source_name && r.source_name !== r.name)
+      ? `<div class="mono" style="font-size:11px; color:var(--muted);">src: ${escHtml(r.source_name)}</div>`
+      : '';
+    const osManagedBadge = r.os_managed
+      ? ` <span class="badge" style="font-size:10px; opacity:.8;" title="OS package manager managed (scanned via OS package)">OS-managed</span>`
+      : '';
+    return `<tr>
+      <td><a href="/hosts/${r.host_id}#sbom">${escHtml(r.host_name)}</a></td>
+      <td>${targetBadge}</td>
+      <td><strong>${escHtml(r.name)}</strong>${osManagedBadge}${srcHint}</td>
+      <td class="mono">${escHtml(r.version)}</td>
+      <td class="mono">${escHtml(r.pkg_type)}</td>
+      <td class="mono" style="color:var(--muted);">${escHtml(r.purl)}<br>${escHtml(r.location)}</td>
+      <td>${fixHtml ? `<div class="sbom-vuln-badge-list">${fixHtml}</div>` : '<span style="color:var(--muted);">-</span>'}</td>
+      <td>${noFixHtml ? `<div class="sbom-vuln-badge-list">${noFixHtml}</div>` : '<span style="color:var(--muted);">-</span>'}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="8" style="color:var(--muted);">No matching components.</td></tr>';
+}
+searchGlobal();
+</script>
+{% endblock %}

@@ -1,0 +1,866 @@
+{% extends "base.html" %}
+{% block title %}Dashboard - HostOps{% endblock %}
+{% block head_extra %}
+  <script src="/static/vendor/chart.umd.min.js"></script>
+{% endblock %}
+{% block content %}
+<div class="dash-header">
+  <div>
+    <h1 class="dash-header-title">Dashboard</h1>
+    <div class="dash-header-sub">
+      フリート全体の稼働状態・OS/アーキテクチャ分布・リソース負荷・SBOM / CVE・監視ステータスを一覧します。
+    </div>
+  </div>
+  <div class="dash-header-actions">
+    <span class="dash-header-meta" id="dash-generated-meta" title="Loading snapshot...">
+      <span class="dash-live-dot" aria-hidden="true"></span>
+      <span id="dash-generated-at">Loading...</span>
+    </span>
+    <button type="button" id="btn-dash-refresh" class="btn" onclick="loadDashboard({manual: true})">Refresh</button>
+    <a href="/hosts" class="btn btn-primary">+ Manage Hosts</a>
+  </div>
+</div>
+
+<div id="dash-banner-msg"></div>
+
+<div class="dash-alert-strip" id="dash-alert-strip" role="region" aria-label="Attention Required" style="display:none;"></div>
+
+<!-- Hero KPI Strip -->
+<div class="dash-kpi-grid">
+  <a href="/hosts" class="dash-kpi-card kpi-accent-green" id="kpi-card-hosts">
+    <div class="dash-kpi-top">
+      <div class="stat-label">Managed Hosts</div>
+      <span class="badge badge-unknown" id="kpi-hosts-badge">-</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-hosts-val">-</div>
+    <div class="dash-kpi-sub" id="kpi-hosts-sub">Loading...</div>
+  </a>
+
+  <div class="dash-kpi-card kpi-accent-sky">
+    <div class="dash-kpi-top">
+      <div class="stat-label">Fleet Resources</div>
+      <span class="mono" style="font-size:11px; color:var(--muted);" id="kpi-res-reporting">- reporting</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-res-cpu">- <span style="font-size:12px;color:var(--muted);font-weight:500;">avg CPU</span></div>
+    <div class="dash-mini-bars">
+      <div>
+        <div class="dash-mini-bar-label">
+          <span>MEM</span>
+          <span id="kpi-res-mem-txt">-</span>
+        </div>
+        <div class="dash-mini-bar">
+          <div class="dash-mini-bar-fill" id="kpi-res-mem-bar" style="width:0%; background:#818cf8;"></div>
+        </div>
+      </div>
+      <div>
+        <div class="dash-mini-bar-label">
+          <span>DISK</span>
+          <span id="kpi-res-disk-txt">-</span>
+        </div>
+        <div class="dash-mini-bar">
+          <div class="dash-mini-bar-fill" id="kpi-res-disk-bar" style="width:0%; background:#34d399;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <a href="/sbom" class="dash-kpi-card kpi-accent-green" id="kpi-card-cves">
+    <div class="dash-kpi-top">
+      <div class="stat-label">Critical / High CVEs</div>
+      <span class="mono" style="font-size:11px; color:var(--muted);" id="kpi-cves-total">Loading...</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-cves-val">-</div>
+    <div class="dash-kpi-sub" id="kpi-cves-sub">Loading...</div>
+  </a>
+
+  <a href="/sbom" class="dash-kpi-card kpi-accent-indigo">
+    <div class="dash-kpi-top">
+      <div class="stat-label">Tracked SBOM Packages</div>
+      <span class="mono" style="font-size:11px; color:var(--muted);" id="kpi-sbom-hosts">Loading...</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-sbom-val">-</div>
+    <div class="dash-kpi-sub" id="kpi-sbom-sub">Loading...</div>
+  </a>
+
+  <a href="/websites" class="dash-kpi-card kpi-accent-green" id="kpi-card-websites">
+    <div class="dash-kpi-top">
+      <div class="stat-label">Website Monitoring</div>
+      <span class="badge badge-unknown" id="kpi-web-badge">-</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-web-val">-</div>
+    <div class="dash-kpi-sub" id="kpi-web-sub">Loading...</div>
+  </a>
+
+  <a href="/asm" class="dash-kpi-card kpi-accent-purple" id="kpi-card-asm">
+    <div class="dash-kpi-top">
+      <div class="stat-label">ASM Open Tickets</div>
+      <span class="mono" style="font-size:11px; color:var(--muted);" id="kpi-asm-total">-</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-asm-val">-</div>
+    <div class="dash-kpi-sub" id="kpi-asm-sub">Loading...</div>
+  </a>
+
+  <a href="/hosts?os_updates=pending" class="dash-kpi-card kpi-accent-green" id="kpi-card-os-updates">
+    <div class="dash-kpi-top">
+      <div class="stat-label">OS Package Updates</div>
+      <span class="badge badge-unknown" id="kpi-osupd-badge">-</span>
+    </div>
+    <div class="dash-kpi-val" id="kpi-osupd-val">-</div>
+    <div class="dash-kpi-sub" id="kpi-osupd-sub">Loading...</div>
+  </a>
+</div>
+
+<!-- 6 Doughnut Charts -->
+<div class="dash-section-head">
+  <h2 class="dash-section-title">Fleet Breakdown &amp; Security Analytics</h2>
+  <span class="dash-section-hint">Hosts ステータス / OS / ARCH / CPU 使用率 / パッケージ数 / CVEs（クリックで Hosts を絞り込み）</span>
+</div>
+
+<div class="dash-chart-grid">
+  <!-- 1. Host Status -->
+  <div class="dash-chart-card">
+    <div class="dash-chart-head">
+      <h3 class="dash-chart-title">Hosts Status</h3>
+      <span class="dash-chart-pill" id="pill-host-status">- hosts</span>
+    </div>
+    <div class="dash-chart-body" id="body-host-status">
+      <div class="dash-doughnut-wrap">
+        <canvas id="chart-host-status"></canvas>
+        <div class="dash-doughnut-center">
+          <div class="dash-center-val" id="center-val-host-status">-</div>
+          <div class="dash-center-lbl" id="center-lbl-host-status">Online</div>
+        </div>
+      </div>
+      <div class="dash-legend" id="legend-host-status"></div>
+    </div>
+    <div class="dash-chart-foot" id="foot-host-status">
+      <span>Direct: - / Reverse: -</span>
+      <span>Tunnels: -</span>
+    </div>
+  </div>
+
+  <!-- 2. Host OS -->
+  <div class="dash-chart-card">
+    <div class="dash-chart-head">
+      <h3 class="dash-chart-title">Hosts OS</h3>
+      <span class="dash-chart-pill" id="pill-host-os">-</span>
+    </div>
+    <div class="dash-chart-body" id="body-host-os">
+      <div class="dash-doughnut-wrap">
+        <canvas id="chart-host-os"></canvas>
+        <div class="dash-doughnut-center">
+          <div class="dash-center-val" id="center-val-host-os">-</div>
+          <div class="dash-center-lbl" id="center-lbl-host-os">Distros</div>
+        </div>
+      </div>
+      <div class="dash-legend" id="legend-host-os"></div>
+    </div>
+    <div class="dash-chart-foot" id="foot-host-os">
+      <span>Top OS distributions</span>
+      <span>Total: -</span>
+    </div>
+  </div>
+
+  <!-- 3. Host ARCH -->
+  <div class="dash-chart-card">
+    <div class="dash-chart-head">
+      <h3 class="dash-chart-title">Hosts ARCH</h3>
+      <span class="dash-chart-pill">CPU Architecture</span>
+    </div>
+    <div class="dash-chart-body" id="body-host-arch">
+      <div class="dash-doughnut-wrap">
+        <canvas id="chart-host-arch"></canvas>
+        <div class="dash-doughnut-center">
+          <div class="dash-center-val" id="center-val-host-arch">-</div>
+          <div class="dash-center-lbl" id="center-lbl-host-arch">Hosts</div>
+        </div>
+      </div>
+      <div class="dash-legend" id="legend-host-arch"></div>
+    </div>
+    <div class="dash-chart-foot" id="foot-host-arch">
+      <span>Agent bins: -/-</span>
+      <span>Outdated: -</span>
+    </div>
+  </div>
+
+  <!-- 4. CPU Usage -->
+  <div class="dash-chart-card">
+    <div class="dash-chart-head">
+      <h3 class="dash-chart-title">CPU Usage</h3>
+      <span class="dash-chart-pill" id="pill-host-cpu">Loading...</span>
+    </div>
+    <div class="dash-chart-body" id="body-host-cpu">
+      <div class="dash-doughnut-wrap">
+        <canvas id="chart-host-cpu"></canvas>
+        <div class="dash-doughnut-center">
+          <div class="dash-center-val" id="center-val-host-cpu">-</div>
+          <div class="dash-center-lbl" id="center-lbl-host-cpu">Avg CPU</div>
+        </div>
+      </div>
+      <div class="dash-legend" id="legend-host-cpu"></div>
+    </div>
+    <div class="dash-chart-foot" id="foot-host-cpu">
+      <span>Fleet Mem: -</span>
+      <span>Disk: -</span>
+    </div>
+  </div>
+
+  <!-- 5. Packages (SBOM) -->
+  <div class="dash-chart-card">
+    <div class="dash-chart-head">
+      <h3 class="dash-chart-title">Packages (SBOM)</h3>
+      <div class="dash-seg-toggle" role="group" aria-label="Packages grouping">
+        <button type="button" class="dash-seg-btn active" data-pkg-mode="by_host" onclick="switchPackagesChart('by_host')">Host</button>
+        <button type="button" class="dash-seg-btn" data-pkg-mode="by_ecosystem" onclick="switchPackagesChart('by_ecosystem')">Eco</button>
+      </div>
+    </div>
+    <div class="dash-chart-body" id="body-host-packages">
+      <div class="dash-doughnut-wrap">
+        <canvas id="chart-host-packages"></canvas>
+        <div class="dash-doughnut-center">
+          <div class="dash-center-val" id="center-val-host-packages">-</div>
+          <div class="dash-center-lbl" id="center-lbl-host-packages">Packages</div>
+        </div>
+      </div>
+      <div class="dash-legend" id="legend-host-packages"></div>
+    </div>
+    <div class="dash-chart-foot" id="foot-host-packages">
+      <span>Host: - / Cont: -</span>
+      <a href="/sbom">Global SBOM &rarr;</a>
+    </div>
+  </div>
+
+  <!-- 6. CVEs -->
+  <div class="dash-chart-card">
+    <div class="dash-chart-head">
+      <h3 class="dash-chart-title">Vulnerabilities (CVEs)</h3>
+      <div class="dash-seg-toggle" role="group" aria-label="CVEs grouping">
+        <button type="button" class="dash-seg-btn active" data-cve-mode="by_severity" onclick="switchCvesChart('by_severity')">Severity</button>
+        <button type="button" class="dash-seg-btn" data-cve-mode="by_host" onclick="switchCvesChart('by_host')">Host</button>
+      </div>
+    </div>
+    <div class="dash-chart-body" id="body-host-cves">
+      <div class="dash-doughnut-wrap">
+        <canvas id="chart-host-cves"></canvas>
+        <div class="dash-doughnut-center">
+          <div class="dash-center-val" id="center-val-host-cves">-</div>
+          <div class="dash-center-lbl" id="center-lbl-host-cves">CVEs</div>
+        </div>
+      </div>
+      <div class="dash-legend" id="legend-host-cves"></div>
+    </div>
+    <div class="dash-chart-foot" id="foot-host-cves">
+      <span>Crit+High: - / Med: -</span>
+      <span>Affected: - hosts</span>
+    </div>
+  </div>
+</div>
+
+<!-- Operational Status Row -->
+<div class="dash-ops-grid">
+  <!-- Website & TLS Monitoring -->
+  <div class="dash-ops-card">
+    <div class="dash-ops-head">
+      <h2>Website &amp; TLS Monitoring</h2>
+      <a href="/websites" class="btn btn-sm">Open Websites Monitor &rarr;</a>
+    </div>
+    <div id="ops-websites-body" style="color:var(--muted); font-size:13px;">Loading...</div>
+    <div id="ops-websites-badges" style="display:flex; gap:8px; flex-wrap:wrap;"></div>
+  </div>
+
+  <!-- ASM Portal Tickets -->
+  <div class="dash-ops-card">
+    <div class="dash-ops-head">
+      <h2>ASM Portal Tickets</h2>
+      <a href="/asm" class="btn btn-sm">Open ASM Tickets &rarr;</a>
+    </div>
+    <div class="dash-asm-pills">
+      <div class="dash-asm-tile">
+        <div class="dash-asm-num" id="asm-num-inv" style="color:#fbbf24;">-</div>
+        <div class="dash-asm-lbl">調査開始</div>
+      </div>
+      <div class="dash-asm-tile">
+        <div class="dash-asm-num" id="asm-num-not" style="color:#7dd3fc;">-</div>
+        <div class="dash-asm-lbl">連絡済み</div>
+      </div>
+      <div class="dash-asm-tile">
+        <div class="dash-asm-num" id="asm-num-rep" style="color:#d8b4fe;">-</div>
+        <div class="dash-asm-lbl">返信あり</div>
+      </div>
+      <div class="dash-asm-tile">
+        <div class="dash-asm-num" id="asm-num-res" style="color:#4ade80;">-</div>
+        <div class="dash-asm-lbl">解決</div>
+      </div>
+    </div>
+    <div class="dash-chart-foot" id="ops-asm-foot">
+      <span>Open Tickets: -</span>
+      <span>Total Tracked: -</span>
+    </div>
+  </div>
+
+  <!-- Agent Fleet & Infrastructure Health -->
+  <div class="dash-ops-card">
+    <div class="dash-ops-head">
+      <h2>Agent &amp; Infrastructure Health</h2>
+      <a href="/hosts" class="btn btn-sm">Fleet View &rarr;</a>
+    </div>
+    <div class="dash-infra-list" id="ops-infra-list">
+      <div style="color:var(--muted); font-size:13px;">Loading...</div>
+    </div>
+  </div>
+</div>
+
+<!-- Recent Audit Events -->
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+    <h2 style="margin:0;">Recent Audit Events</h2>
+    <a href="/audit" class="btn btn-sm">View All Audit Logs &rarr;</a>
+  </div>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr><th>Time (UTC)</th><th>User</th><th>Action</th><th>Target</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="dash-audit-tbody">
+        <tr><td colspan="5" style="color:var(--muted);">Loading audit events...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const DASH_AUTO_REFRESH_MS = 15000;
+let DASHBOARD_CHARTS = {};
+const dashChartInstances = {};
+let _activePkgMode = 'by_host';
+let _activeCveMode = 'by_severity';
+let _dashLoadGen = 0;
+let _dashAutoTimer = null;
+let _dashHasLoaded = false;
+
+function renderDoughnutCard(key, payload, emptyText, animate = true) {
+  const bodyEl = document.getElementById(`body-${key}`);
+  const legendEl = document.getElementById(`legend-${key}`);
+  const centerValEl = document.getElementById(`center-val-${key}`);
+  const centerLblEl = document.getElementById(`center-lbl-${key}`);
+  const canvas = document.getElementById(`chart-${key}`);
+  if (!bodyEl || !canvas) return;
+
+  const labels = Array.isArray(payload && payload.labels) ? payload.labels : [];
+  const values = Array.isArray(payload && payload.values) ? payload.values : [];
+  const colors = Array.isArray(payload && payload.colors) ? payload.colors : [];
+  const hrefs = Array.isArray(payload && payload.hrefs) ? payload.hrefs : [];
+  const total = values.reduce((acc, v) => acc + Number(v || 0), 0);
+
+  if (centerValEl && payload) centerValEl.textContent = payload.center_value || '-';
+  if (centerLblEl && payload && payload.center_label) centerLblEl.textContent = payload.center_label;
+
+  if (total <= 0 || labels.length === 0 || typeof Chart === 'undefined') {
+    if (dashChartInstances[key]) {
+      dashChartInstances[key].destroy();
+      delete dashChartInstances[key];
+    }
+    const wrap = canvas.closest('.dash-doughnut-wrap');
+    if (wrap) wrap.style.display = 'none';
+    if (legendEl) legendEl.style.display = 'none';
+    let emptyBox = bodyEl.querySelector('.dash-chart-empty');
+    if (!emptyBox) {
+      emptyBox = document.createElement('div');
+      emptyBox.className = 'dash-chart-empty';
+      bodyEl.appendChild(emptyBox);
+    }
+    emptyBox.textContent = emptyText || 'No data available';
+    return;
+  }
+
+  const wrap = canvas.closest('.dash-doughnut-wrap');
+  if (wrap) wrap.style.display = '';
+  if (legendEl) legendEl.style.display = '';
+  const oldEmpty = bodyEl.querySelector('.dash-chart-empty');
+  if (oldEmpty) oldEmpty.remove();
+
+  if (dashChartInstances[key]) {
+    const ch = dashChartInstances[key];
+    ch.data.labels = labels;
+    ch.data.datasets[0].data = values;
+    ch.data.datasets[0].backgroundColor = colors;
+    ch.$sliceHrefs = hrefs;
+    ch.options.animation = { duration: animate ? 300 : 0 };
+    ch.update();
+  } else {
+    const ch = new Chart(canvas.getContext('2d'), {
+      type: 'doughnut',
+      data: {
+        labels: labels,
+        datasets: [{
+          data: values,
+          backgroundColor: colors,
+          borderColor: '#1e293b',
+          borderWidth: 2,
+          hoverOffset: 5,
+        }],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        cutout: '66%',
+        animation: { duration: animate ? 420 : 0 },
+        onHover: (evt, elements, chart) => {
+          const target = evt && evt.native && evt.native.target;
+          if (!target) return;
+          const idx = elements && elements.length ? elements[0].index : -1;
+          const hasHref = idx >= 0 && chart.$sliceHrefs && chart.$sliceHrefs[idx];
+          target.style.cursor = hasHref ? 'pointer' : 'default';
+        },
+        onClick: (evt, elements, chart) => {
+          if (!elements || !elements.length) return;
+          const idx = elements[0].index;
+          const href = chart.$sliceHrefs && chart.$sliceHrefs[idx];
+          if (!href) return;
+          const nativeEvt = evt && evt.native;
+          if (nativeEvt && (nativeEvt.ctrlKey || nativeEvt.metaKey || nativeEvt.button === 1)) {
+            window.open(href, '_blank', 'noopener');
+          } else {
+            window.location.href = href;
+          }
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: '#0f172a',
+            borderColor: '#334155',
+            borderWidth: 1,
+            titleColor: '#f8fafc',
+            bodyColor: '#e2e8f0',
+            padding: 9,
+            callbacks: {
+              label: (ctx) => {
+                const val = Number(ctx.parsed || 0);
+                const t = (ctx.dataset.data || []).reduce((a, b) => a + Number(b || 0), 0);
+                const pct = t > 0 ? ((val / t) * 100).toFixed(1) : '0.0';
+                return ` ${ctx.label}: ${val.toLocaleString()} (${pct}%)`;
+              },
+            },
+          },
+        },
+      },
+    });
+    ch.$sliceHrefs = hrefs;
+    dashChartInstances[key] = ch;
+  }
+
+  if (legendEl) {
+    legendEl.innerHTML = labels.map((lbl, idx) => {
+      const val = Number(values[idx] || 0);
+      const pct = total > 0 ? ((val / total) * 100).toFixed(1) : '0.0';
+      const col = colors[idx] || '#64748b';
+      const href = hrefs[idx] || '';
+      const inner = `
+        <span class="dash-legend-left">
+          <span class="dash-legend-dot" style="background:${escHtml(col)};"></span>
+          <span class="dash-legend-name">${escHtml(lbl)}</span>
+        </span>
+        <span class="dash-legend-val">${val.toLocaleString()} (${pct}%)</span>`;
+      if (href) {
+        return `<a class="dash-legend-item dash-legend-link" href="${escHtml(href)}" title="${escHtml(lbl)}: ${val} (${pct}%) — Click to filter Hosts">${inner}</a>`;
+      }
+      return `<div class="dash-legend-item" title="${escHtml(lbl)}: ${val} (${pct}%)">${inner}</div>`;
+    }).join('');
+  }
+}
+
+function switchPackagesChart(mode) {
+  _activePkgMode = mode || 'by_host';
+  document.querySelectorAll('[data-pkg-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.pkgMode === _activePkgMode);
+  });
+  const payload = DASHBOARD_CHARTS.packages && DASHBOARD_CHARTS.packages[_activePkgMode];
+  const emptyMsg = DASHBOARD_CHARTS._sbomLoaded === false
+    ? 'SBOM データを読み込み中...'
+    : 'SBOM データがまだ収集されていません';
+  renderDoughnutCard('host-packages', payload, emptyMsg, false);
+}
+
+function switchCvesChart(mode) {
+  _activeCveMode = mode || 'by_severity';
+  document.querySelectorAll('[data-cve-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.cveMode === _activeCveMode);
+  });
+  const payload = DASHBOARD_CHARTS.cves && DASHBOARD_CHARTS.cves[_activeCveMode];
+  const emptyMsg = DASHBOARD_CHARTS._sbomLoaded === false
+    ? 'CVE データを読み込み中...'
+    : '検出された CVE はありません (0 件)';
+  renderDoughnutCard('host-cves', payload, emptyMsg, false);
+}
+
+function renderDashboard(data, isFirstDraw) {
+  const h = data.hosts || {};
+  const r = data.resources || {};
+  const sbom = data.sbom || {};
+  const cves = data.cves || {};
+  const w = data.websites || {};
+  const asm = data.asm || {};
+  const ou = data.os_updates || {};
+  const fh = data.fleet_health || {};
+  const sbomLoaded = !!data.sbom_cve_loaded;
+
+  const genEl = document.getElementById('dash-generated-at');
+  const genMeta = document.getElementById('dash-generated-meta');
+  if (genEl) genEl.textContent = (data.generated_at || '') + (sbomLoaded ? '' : ' (loading SBOM/CVE...)');
+  if (genMeta) genMeta.title = `Snapshot generated at ${data.generated_at || ''}`;
+
+  // Alerts
+  const alertStrip = document.getElementById('dash-alert-strip');
+  const alerts = data.alerts || [];
+  if (alertStrip) {
+    if (alerts.length > 0) {
+      alertStrip.innerHTML = `<span class="dash-alert-label">Attention Required</span>`
+        + alerts.map(al => `<a href="${escHtml(al.href)}" class="dash-alert-pill sev-${escHtml(al.severity)}">
+            <span>${escHtml(al.title)}</span>
+            <span class="dash-alert-detail">${escHtml(al.detail)}</span>
+          </a>`).join('');
+      alertStrip.style.display = '';
+    } else {
+      alertStrip.style.display = 'none';
+      alertStrip.innerHTML = '';
+    }
+  }
+
+  // KPI 1: Hosts
+  const hostsCard = document.getElementById('kpi-card-hosts');
+  if (hostsCard) hostsCard.className = `dash-kpi-card ${h.offline === 0 ? 'kpi-accent-green' : 'kpi-accent-red'}`;
+  const hostsBadge = document.getElementById('kpi-hosts-badge');
+  if (hostsBadge) {
+    hostsBadge.className = `badge ${h.offline === 0 && h.total > 0 ? 'badge-online' : (h.offline > 0 ? 'badge-offline' : 'badge-unknown')}`;
+    hostsBadge.textContent = `${Math.round(h.online_rate || 0)}% UP`;
+  }
+  const hostsVal = document.getElementById('kpi-hosts-val');
+  if (hostsVal) hostsVal.innerHTML = `${h.online ?? 0} <span style="font-size:15px;color:var(--muted);font-weight:500;">/ ${h.total ?? 0}</span>`;
+  const hostsSub = document.getElementById('kpi-hosts-sub');
+  if (hostsSub) hostsSub.textContent = `online:${h.online ?? 0} offline:${h.offline ?? 0} pending:${h.pending ?? 0}`;
+
+  // KPI 2: Resources
+  const repEl = document.getElementById('kpi-res-reporting');
+  if (repEl) repEl.textContent = `${r.metrics_hosts ?? 0} reporting`;
+  const cpuEl = document.getElementById('kpi-res-cpu');
+  if (cpuEl) {
+    const cpuStr = r.avg_cpu !== null && r.avg_cpu !== undefined ? `${Number(r.avg_cpu).toFixed(1)}%` : '-';
+    cpuEl.innerHTML = `${cpuStr} <span style="font-size:12px;color:var(--muted);font-weight:500;">avg CPU</span>`;
+  }
+  const memTxt = document.getElementById('kpi-res-mem-txt');
+  const memBar = document.getElementById('kpi-res-mem-bar');
+  if (memTxt) memTxt.textContent = r.mem_percent !== null && r.mem_percent !== undefined ? `${Math.round(r.mem_percent)}%` : '-';
+  if (memBar) memBar.style.width = `${Math.min(r.mem_percent || 0, 100)}%`;
+  const diskTxt = document.getElementById('kpi-res-disk-txt');
+  const diskBar = document.getElementById('kpi-res-disk-bar');
+  if (diskTxt) diskTxt.textContent = r.disk_percent !== null && r.disk_percent !== undefined ? `${Math.round(r.disk_percent)}%` : '-';
+  if (diskBar) diskBar.style.width = `${Math.min(r.disk_percent || 0, 100)}%`;
+
+  // KPI 3: CVEs
+  const cveCard = document.getElementById('kpi-card-cves');
+  const cveTotal = document.getElementById('kpi-cves-total');
+  const cveVal = document.getElementById('kpi-cves-val');
+  const cveSub = document.getElementById('kpi-cves-sub');
+  if (sbomLoaded) {
+    if (cveCard) cveCard.className = `dash-kpi-card ${cves.crit_high > 0 ? 'kpi-accent-red' : 'kpi-accent-green'}`;
+    if (cveTotal) cveTotal.textContent = `total ${cves.total ?? 0}`;
+    if (cveVal) {
+      cveVal.textContent = String(cves.crit_high ?? 0);
+      cveVal.style.color = cves.crit_high > 0 ? '#f87171' : '#4ade80';
+    }
+    if (cveSub) cveSub.innerHTML = `crit:${cves.critical ?? 0} high:${cves.high ?? 0} &middot; ${cves.affected_hosts ?? 0} hosts`;
+  } else {
+    if (cveTotal) cveTotal.textContent = 'loading...';
+    if (cveVal) { cveVal.textContent = '...'; cveVal.style.color = 'var(--muted)'; }
+    if (cveSub) cveSub.textContent = 'Loading CVE stats...';
+  }
+
+  // KPI 4: SBOM
+  const sbomHosts = document.getElementById('kpi-sbom-hosts');
+  const sbomVal = document.getElementById('kpi-sbom-val');
+  const sbomSub = document.getElementById('kpi-sbom-sub');
+  if (sbomLoaded) {
+    if (sbomHosts) sbomHosts.textContent = `${sbom.hosts_with_sbom ?? 0} hosts`;
+    if (sbomVal) sbomVal.textContent = Number(sbom.total_components || 0).toLocaleString();
+    if (sbomSub) sbomSub.textContent = `host:${Number(sbom.host_components || 0).toLocaleString()} container:${Number(sbom.container_components || 0).toLocaleString()}`;
+  } else {
+    if (sbomHosts) sbomHosts.textContent = 'loading...';
+    if (sbomVal) sbomVal.textContent = '...';
+    if (sbomSub) sbomSub.textContent = 'Loading SBOM stats...';
+  }
+
+  // KPI 5: Websites
+  const webCard = document.getElementById('kpi-card-websites');
+  const webBadge = document.getElementById('kpi-web-badge');
+  const webVal = document.getElementById('kpi-web-val');
+  const webSub = document.getElementById('kpi-web-sub');
+  if (webCard) webCard.className = `dash-kpi-card ${w.down > 0 ? 'kpi-accent-red' : ((w.degraded > 0 || w.tls_issues > 0) ? 'kpi-accent-amber' : 'kpi-accent-green')}`;
+  if (webBadge) {
+    webBadge.className = `badge ${w.down > 0 ? 'badge-down' : ((w.degraded > 0 || w.tls_issues > 0) ? 'badge-degraded' : 'badge-up')}`;
+    webBadge.textContent = w.down > 0 ? 'ALERT' : ((w.degraded > 0 || w.tls_issues > 0) ? 'WARN' : 'OK');
+  }
+  if (webVal) webVal.innerHTML = `${w.up ?? 0} <span style="font-size:15px;color:var(--muted);font-weight:500;">/ ${w.total ?? 0} UP</span>`;
+  if (webSub) webSub.textContent = `down:${w.down ?? 0} degraded:${w.degraded ?? 0} tls_warn:${w.tls_issues ?? 0}`;
+
+  // KPI 6: ASM
+  const asmCard = document.getElementById('kpi-card-asm');
+  const asmTotal = document.getElementById('kpi-asm-total');
+  const asmVal = document.getElementById('kpi-asm-val');
+  const asmSub = document.getElementById('kpi-asm-sub');
+  if (asmCard) asmCard.className = `dash-kpi-card ${asm.open_total > 0 ? 'kpi-accent-amber' : 'kpi-accent-purple'}`;
+  if (asmTotal) asmTotal.textContent = `total ${asm.total ?? 0}`;
+  if (asmVal) {
+    asmVal.textContent = String(asm.open_total ?? 0);
+    asmVal.style.color = asm.investigating > 0 ? '#fbbf24' : '#f8fafc';
+  }
+  if (asmSub) asmSub.textContent = `調査:${asm.investigating ?? 0} 連絡:${asm.notified ?? 0} 返信:${asm.replied ?? 0}`;
+
+  // KPI 7: OS Package Updates
+  const ouCard = document.getElementById('kpi-card-os-updates');
+  const ouBadge = document.getElementById('kpi-osupd-badge');
+  const ouVal = document.getElementById('kpi-osupd-val');
+  const ouSub = document.getElementById('kpi-osupd-sub');
+  const ouSecHosts = ou.hosts_with_security_updates ?? 0;
+  const ouRebHosts = ou.hosts_reboot_required ?? 0;
+  const ouUpdHosts = ou.hosts_with_updates ?? 0;
+  const ouTotalPkg = ou.total_pending_updates ?? 0;
+  const ouSecPkg = ou.total_security_updates ?? 0;
+  if (ouCard) {
+    ouCard.className = `dash-kpi-card ${ouSecHosts > 0 ? 'kpi-accent-amber' : (ouRebHosts > 0 || ouUpdHosts > 0 ? 'kpi-accent-sky' : 'kpi-accent-green')}`;
+    if (ouSecHosts > 0) ouCard.href = '/hosts?os_updates=security';
+    else if (ouRebHosts > 0) ouCard.href = '/hosts?os_updates=reboot';
+    else ouCard.href = '/hosts?os_updates=pending';
+  }
+  if (ouBadge) {
+    if (ouSecHosts > 0) {
+      ouBadge.className = 'badge badge-degraded';
+      ouBadge.textContent = `${ouSecPkg} SEC`;
+    } else if (ouRebHosts > 0) {
+      ouBadge.className = 'badge badge-pending';
+      ouBadge.textContent = `${ouRebHosts} REBOOT`;
+    } else if (ouUpdHosts > 0) {
+      ouBadge.className = 'badge badge-low';
+      ouBadge.textContent = `${ouUpdHosts} HOSTS`;
+    } else {
+      ouBadge.className = 'badge badge-online';
+      ouBadge.textContent = 'UP TO DATE';
+    }
+  }
+  if (ouVal) {
+    ouVal.innerHTML = `${ouTotalPkg} <span style="font-size:15px;color:var(--muted);font-weight:500;">pkgs / ${ouUpdHosts} hosts</span>`;
+  }
+  if (ouSub) {
+    ouSub.textContent = `sec:${ouSecPkg} (${ouSecHosts}h) · reboot:${ouRebHosts}h · checked:${ou.checked_hosts ?? 0}h`;
+  }
+
+  // Charts & Footers
+  DASHBOARD_CHARTS = Object.assign({}, data.charts || {}, {_sbomLoaded: sbomLoaded});
+  const anim = !!isFirstDraw;
+
+  const pillStatus = document.getElementById('pill-host-status');
+  if (pillStatus) pillStatus.textContent = `${h.total ?? 0} hosts`;
+  const footStatus = document.getElementById('foot-host-status');
+  if (footStatus) footStatus.innerHTML = `<span>Direct: ${h.direct ?? 0} / Reverse: ${h.reverse ?? 0}</span><span>Tunnels: ${h.tunnel_connected ?? 0}</span>`;
+  renderDoughnutCard('host-status', DASHBOARD_CHARTS.status, 'ホストがまだ登録されていません', anim);
+
+  const pillOs = document.getElementById('pill-host-os');
+  if (pillOs && DASHBOARD_CHARTS.os) pillOs.textContent = `${DASHBOARD_CHARTS.os.center_value} ${DASHBOARD_CHARTS.os.center_label}`;
+  const footOs = document.getElementById('foot-host-os');
+  if (footOs) footOs.innerHTML = `<span>Top OS distributions</span><span>Total: ${h.total ?? 0}</span>`;
+  renderDoughnutCard('host-os', DASHBOARD_CHARTS.os, 'OS 情報がまだ収集されていません', anim);
+
+  const footArch = document.getElementById('foot-host-arch');
+  if (footArch) footArch.innerHTML = `<span>Agent bins: ${fh.built_bins ?? 0}/${fh.total_bins ?? 0}</span><span>Outdated: ${fh.agent_outdated ?? 0}</span>`;
+  renderDoughnutCard('host-arch', DASHBOARD_CHARTS.arch, 'ARCH 情報がまだ収集されていません', anim);
+
+  const pillCpu = document.getElementById('pill-host-cpu');
+  if (pillCpu) {
+    pillCpu.title = r.peak_cpu_host || '';
+    pillCpu.textContent = (r.peak_cpu !== null && r.peak_cpu !== undefined)
+      ? `Peak: ${r.peak_cpu_host} (${Number(r.peak_cpu).toFixed(1)}%)`
+      : 'No metrics';
+  }
+  const footCpu = document.getElementById('foot-host-cpu');
+  if (footCpu) {
+    const mStr = r.mem_percent !== null && r.mem_percent !== undefined ? `${Number(r.mem_percent).toFixed(1)}%` : '-';
+    const dStr = r.disk_percent !== null && r.disk_percent !== undefined ? `${Number(r.disk_percent).toFixed(1)}%` : '-';
+    footCpu.innerHTML = `<span>Fleet Mem: ${mStr}</span><span>Disk: ${dStr}</span>`;
+  }
+  renderDoughnutCard('host-cpu', DASHBOARD_CHARTS.cpu, 'CPU メトリクスがまだ収集されていません', anim);
+
+  const footPkg = document.getElementById('foot-host-packages');
+  if (footPkg) {
+    footPkg.innerHTML = sbomLoaded
+      ? `<span>Host: ${Number(sbom.host_components || 0).toLocaleString()} / Cont: ${Number(sbom.container_components || 0).toLocaleString()}</span><a href="/sbom">Global SBOM &rarr;</a>`
+      : `<span>Loading SBOM...</span><a href="/sbom">Global SBOM &rarr;</a>`;
+  }
+  switchPackagesChart(_activePkgMode);
+
+  const footCves = document.getElementById('foot-host-cves');
+  if (footCves) {
+    footCves.innerHTML = sbomLoaded
+      ? `<span>Crit+High: ${cves.crit_high ?? 0} / Med: ${cves.medium ?? 0}</span><span>Affected: ${cves.affected_hosts ?? 0} hosts</span>`
+      : `<span>Loading CVEs...</span><span>Affected: - hosts</span>`;
+  }
+  switchCvesChart(_activeCveMode);
+
+  // Operational Status: Websites
+  const opsWebBody = document.getElementById('ops-websites-body');
+  const opsWebBadges = document.getElementById('ops-websites-badges');
+  if (opsWebBody) {
+    const wt = w.total > 0 ? w.total : 1;
+    let segs = '';
+    if (w.up > 0) segs += `<div class="dash-progress-seg" style="width:${(w.up / wt) * 100}%; background:#22c55e;" title="UP: ${w.up}"></div>`;
+    if (w.degraded > 0) segs += `<div class="dash-progress-seg" style="width:${(w.degraded / wt) * 100}%; background:#f59e0b;" title="Degraded: ${w.degraded}"></div>`;
+    if (w.down > 0) segs += `<div class="dash-progress-seg" style="width:${(w.down / wt) * 100}%; background:#ef4444;" title="Down: ${w.down}"></div>`;
+    if (w.paused > 0) segs += `<div class="dash-progress-seg" style="width:${(w.paused / wt) * 100}%; background:#64748b;" title="Paused: ${w.paused}"></div>`;
+    opsWebBody.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:8px;">
+        <span style="font-size:20px; font-weight:700; color:#f8fafc;">${w.up ?? 0} / ${w.total ?? 0} <span style="font-size:13px; color:var(--muted); font-weight:400;">UP</span></span>
+        <span class="mono" style="font-size:11.5px; color:var(--muted);">paused: ${w.paused ?? 0}</span>
+      </div>
+      <div class="dash-progress-track" aria-label="Website status breakdown">${segs}</div>
+    `;
+  }
+  if (opsWebBadges) {
+    let bhtml = '';
+    if (w.degraded > 0) bhtml += `<span class="badge badge-degraded">${w.degraded} degraded</span>`;
+    if (w.down > 0) bhtml += `<span class="badge badge-down">${w.down} down</span>`;
+    if (w.tls_issues > 0) bhtml += `<span class="badge badge-tls-warning">${w.tls_issues} TLS warning/expired</span>`;
+    else if (w.total > 0) bhtml += `<span class="badge badge-tls-ok">All TLS OK</span>`;
+    else bhtml += `<span class="badge badge-unknown">No websites registered</span>`;
+    opsWebBadges.innerHTML = bhtml;
+  }
+
+  // Operational Status: ASM
+  document.getElementById('asm-num-inv').textContent = String(asm.investigating ?? 0);
+  document.getElementById('asm-num-not').textContent = String(asm.notified ?? 0);
+  document.getElementById('asm-num-rep').textContent = String(asm.replied ?? 0);
+  document.getElementById('asm-num-res').textContent = String(asm.resolved ?? 0);
+  const asmFoot = document.getElementById('ops-asm-foot');
+  if (asmFoot) asmFoot.innerHTML = `<span>Open Tickets: ${asm.open_total ?? 0}</span><span>Total Tracked: ${asm.total ?? 0}</span>`;
+
+  // Operational Status: Infra Health
+  const infraList = document.getElementById('ops-infra-list');
+  if (infraList) {
+    const agentBadge = fh.agent_outdated > 0
+      ? `<span class="badge badge-pending">${fh.agent_outdated} outdated</span>`
+      : (h.online > 0 ? `<span class="badge badge-online">Up to date</span>` : `<span class="badge badge-unknown">-</span>`);
+    const dockerVal = fh.docker_hosts > 0
+      ? `<span>${fh.containers_running}/${fh.containers_total} (${fh.docker_hosts} hosts)</span>`
+        + (fh.containers_unhealthy > 0 ? `<span class="badge badge-critical">${fh.containers_unhealthy} unhealthy</span>` : `<span class="badge badge-online">Healthy</span>`)
+      : `<span>Not detected</span>`;
+    let pveCephVal = '';
+    if (fh.proxmox_hosts > 0) pveCephVal += `<span>PVE ${fh.guests_running}/${fh.guests_total}</span>`;
+    if (fh.ceph_hosts > 0) {
+      const cCls = fh.ceph_health === 'HEALTH_OK' ? 'badge-online' : (fh.ceph_health === 'HEALTH_WARN' ? 'badge-pending' : 'badge-offline');
+      pveCephVal += `<span class="badge ${cCls}">${escHtml(fh.ceph_health)}</span>`;
+    }
+    if (!pveCephVal) pveCephVal = `<span>Not detected</span>`;
+    const hwVal = fh.hw_hosts > 0
+      ? `<span>${fh.hw_hosts} hosts</span>`
+        + (fh.hw_unhealthy_hosts > 0 ? `<span class="badge badge-offline">${fh.hw_unhealthy_hosts} alert</span>` : `<span class="badge badge-online">OK</span>`)
+      : `<span>Not detected</span>`;
+
+    infraList.innerHTML = `
+      <div class="dash-infra-row"><span class="dash-infra-name">Agent Versions</span><span class="dash-infra-val"><span>latest:${fh.agent_latest ?? 0}</span>${agentBadge}</span></div>
+      <div class="dash-infra-row"><span class="dash-infra-name">Docker Containers</span><span class="dash-infra-val">${dockerVal}</span></div>
+      <div class="dash-infra-row"><span class="dash-infra-name">Proxmox &amp; Ceph</span><span class="dash-infra-val">${pveCephVal}</span></div>
+      <div class="dash-infra-row"><span class="dash-infra-name">RAID &amp; S.M.A.R.T.</span><span class="dash-infra-val">${hwVal}</span></div>
+    `;
+  }
+
+  // Recent Audits
+  const auditTbody = document.getElementById('dash-audit-tbody');
+  if (auditTbody && Array.isArray(data.recent_audits)) {
+    auditTbody.innerHTML = data.recent_audits.map(a => `<tr>
+      <td class="mono" style="color:var(--muted); white-space:nowrap;">${escHtml(a.created_at)}</td>
+      <td>${escHtml(a.username)}</td>
+      <td class="mono">${escHtml(a.action)}</td>
+      <td class="mono">${escHtml(a.target)}</td>
+      <td class="mono" style="color:var(--muted);">${escHtml(a.detail)}</td>
+    </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted);">No audit records yet.</td></tr>';
+  }
+}
+
+async function loadDashboard({progressive = false, manual = false} = {}) {
+  const gen = ++_dashLoadGen;
+  const btn = document.getElementById('btn-dash-refresh');
+  if (manual && btn) btn.disabled = true;
+
+  try {
+    if (progressive) {
+      let fullApplied = false;
+      const fastP = fetch('/api/v1/dashboard/summary?include_sbom_cve=false&audit_limit=15')
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && gen === _dashLoadGen && !fullApplied) {
+            const first = !_dashHasLoaded;
+            _dashHasLoaded = true;
+            renderDashboard(data, first);
+          }
+        })
+        .catch(() => {});
+      const fullP = fetch('/api/v1/dashboard/summary?include_sbom_cve=true&audit_limit=15')
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(data => {
+          if (gen === _dashLoadGen) {
+            fullApplied = true;
+            const first = !_dashHasLoaded;
+            _dashHasLoaded = true;
+            renderDashboard(data, first);
+          }
+        });
+      await Promise.all([fastP, fullP]);
+    } else {
+      const res = await fetch('/api/v1/dashboard/summary?include_sbom_cve=true&audit_limit=15');
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (gen === _dashLoadGen) {
+        const first = !_dashHasLoaded;
+        _dashHasLoaded = true;
+        renderDashboard(data, first);
+      }
+    }
+  } catch (err) {
+    if (gen === _dashLoadGen) {
+      const genEl = document.getElementById('dash-generated-at');
+      if (genEl) genEl.textContent = 'Update failed';
+      if (!_dashHasLoaded) {
+        const banner = document.getElementById('dash-banner-msg');
+        if (banner) banner.innerHTML = `<div class="alert alert-error">Failed to load dashboard (${escHtml(err.message || 'error')}).</div>`;
+      }
+    }
+  } finally {
+    if (manual && btn) btn.disabled = false;
+  }
+}
+
+function startDashAutoRefresh() {
+  stopDashAutoRefresh();
+  _dashAutoTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') loadDashboard({progressive: false});
+  }, DASH_AUTO_REFRESH_MS);
+}
+
+function stopDashAutoRefresh() {
+  if (_dashAutoTimer) { clearInterval(_dashAutoTimer); _dashAutoTimer = null; }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    loadDashboard({progressive: false});
+    startDashAutoRefresh();
+  } else {
+    stopDashAutoRefresh();
+  }
+});
+
+document.addEventListener('DOMContentLoaded', () => {
+  loadDashboard({progressive: true});
+  startDashAutoRefresh();
+});
+</script>
+{% endblock %}

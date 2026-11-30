@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}HostOps{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  {% block head_extra %}{% endblock %}
+</head>
+<body>
+  {% if user %}
+  <header class="topbar">
+    <div class="nav-links">
+      <a href="/" class="brand">HostOps</a>
+      <a href="/">Dashboard</a>
+      <a href="/hosts">Hosts</a>
+      {% if user.role == 'admin' %}
+      <a href="/console">Console</a>
+      {% endif %}
+      <a href="/websites">Websites</a>
+      <a href="/asm">ASM Tickets</a>
+      <a href="/sbom">Global SBOM</a>
+      <a href="/audit">Audit Logs</a>
+      {% if user.role == 'admin' %}
+      <a href="/users">Users</a>
+      {% endif %}
+      <a href="/settings">Settings</a>
+    </div>
+    <div class="user-box">
+      <span>{{ user.username }} ({{ user.role }})</span>
+      <a href="/sp" class="btn btn-sm">Mobile</a>
+      <button type="button" class="btn btn-sm" onclick="openSelfPasswordModal()">Password</button>
+      <form method="post" action="/logout" style="margin:0;">
+        <button type="submit" class="btn btn-sm">Logout</button>
+      </form>
+    </div>
+  </header>
+  {% endif %}
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+  {% if user %}
+  <div id="self-password-modal" class="modal-backdrop" onclick="if (event.target === this) closeSelfPasswordModal()">
+    <div class="modal-dialog" style="width:min(440px, 100%);">
+      <div class="modal-header">
+        <h3>Change Password ({{ user.username }})</h3>
+        <button type="button" class="btn btn-sm" onclick="closeSelfPasswordModal()">Close</button>
+      </div>
+      <div id="self-pw-status"></div>
+      <form id="self-pw-form" onsubmit="submitSelfPassword(event)" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="field">
+          <label for="self-pw-current">Current Password</label>
+          <input id="self-pw-current" type="password" required autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label for="self-pw-new">New Password</label>
+          <input id="self-pw-new" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6文字以上">
+        </div>
+        <div class="field">
+          <label for="self-pw-confirm">Confirm New Password</label>
+          <input id="self-pw-confirm" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="新しいパスワードを再入力">
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+          <button type="button" class="btn" onclick="closeSelfPasswordModal()">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="self-pw-submit">Update Password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  {% endif %}
+  <script>
+    function escHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    }
+    function fmtBytes(bytes) {
+      if (!bytes || bytes <= 0) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let i = 0;
+      let val = bytes;
+      while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+      return val.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+    }
+    function formatApiError(err, fallback = 'Request failed') {
+      if (!err) return fallback;
+      if (typeof err === 'string') return err;
+      const d = err.detail;
+      if (typeof d === 'string' && d.trim()) return d;
+      if (Array.isArray(d) && d.length) {
+        return d.map(item => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            const loc = Array.isArray(item.loc) ? item.loc.filter(p => p !== 'body').join('.') : '';
+            const msg = item.msg || JSON.stringify(item);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return String(item);
+        }).join('; ');
+      }
+      if (d && typeof d === 'object') return JSON.stringify(d);
+      if (typeof err.message === 'string' && err.message.trim()) return err.message;
+      return fallback;
+    }
+    {% if user %}
+    function openSelfPasswordModal() {
+      const form = document.getElementById('self-pw-form');
+      if (form) form.reset();
+      const statusEl = document.getElementById('self-pw-status');
+      if (statusEl) statusEl.innerHTML = '';
+      const modal = document.getElementById('self-password-modal');
+      if (modal) {
+        modal.classList.add('open');
+        const cur = document.getElementById('self-pw-current');
+        if (cur) cur.focus();
+      }
+    }
+    function closeSelfPasswordModal() {
+      const modal = document.getElementById('self-password-modal');
+      if (modal) modal.classList.remove('open');
+    }
+    async function submitSelfPassword(ev) {
+      ev.preventDefault();
+      const statusEl = document.getElementById('self-pw-status');
+      const submitBtn = document.getElementById('self-pw-submit');
+      const cur = document.getElementById('self-pw-current').value;
+      const next = document.getElementById('self-pw-new').value;
+      const confirmVal = document.getElementById('self-pw-confirm').value;
+      if (next.length < 6) {
+        statusEl.innerHTML = '<div class="alert alert-error">新しいパスワードは6文字以上で入力してください。</div>';
+        return;
+      }
+      if (next !== confirmVal) {
+        statusEl.innerHTML = '<div class="alert alert-error">新しいパスワード（確認）が一致しません。</div>';
+        return;
+      }
+      if (cur === next) {
+        statusEl.innerHTML = '<div class="alert alert-error">現在とは異なるパスワードを設定してください。</div>';
+        return;
+      }
+      submitBtn.disabled = true;
+      statusEl.innerHTML = '';
+      try {
+        const res = await fetch('/api/v1/auth/me/password', {
+          method: 'PUT',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({current_password: cur, new_password: next}),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok) {
+          document.getElementById('self-pw-form').reset();
+          statusEl.innerHTML = '<div class="alert alert-ok">パスワードを更新しました（他のログイン中セッションは失効しました）。</div>';
+          setTimeout(() => closeSelfPasswordModal(), 900);
+        } else {
+          statusEl.innerHTML = `<div class="alert alert-error">${escHtml(formatApiError(data, 'パスワードの更新に失敗しました'))}</div>`;
+        }
+      } catch (err) {
+        statusEl.innerHTML = '<div class="alert alert-error">通信エラーが発生しました。</div>';
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        const modal = document.getElementById('self-password-modal');
+        if (modal && modal.classList.contains('open')) closeSelfPasswordModal();
+      }
+    });
+    {% endif %}
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

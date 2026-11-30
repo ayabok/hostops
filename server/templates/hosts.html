@@ -1,0 +1,2163 @@
+{% extends "base.html" %}
+{% block title %}Hosts - HostOps{% endblock %}
+{% block content %}
+<div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:16px;">
+  <div>
+    <h1 style="margin:0;">Hosts</h1>
+    <div style="color:var(--muted); font-size:13px; margin-top:2px;">
+      監視対象ホストの登録・グループ管理・エージェントバイナリのビルドと一斉更新を管理します。
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+    <span id="hosts-last-refresh" class="mono" style="font-size:12px; color:var(--muted);">Loading...</span>
+    <button type="button" id="btn-hosts-refresh" class="btn" onclick="loadHostsOverview({manual: true})">Refresh</button>
+    {% if user.role == 'admin' %}
+    <button type="button" class="btn btn-primary" onclick="openAddHostForm()">+ Add Host</button>
+    {% endif %}
+  </div>
+</div>
+
+<div id="hosts-banner-msg"></div>
+
+<div class="grid grid-4" style="margin-bottom: 16px;">
+  <div class="card">
+    <div class="stat-label">Managed Hosts</div>
+    <div class="stat-value" id="kpi-hosts-online">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-hosts-online-sub">Loading...</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Agent Versions</div>
+    <div class="stat-value" id="kpi-agent-status">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-agent-status-sub">Loading...</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Host Crit/High CVEs</div>
+    <div class="stat-value" id="kpi-host-cve">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-host-cve-sub">Loading...</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Host Groups</div>
+    <div class="stat-value" id="kpi-host-groups">-</div>
+    <div class="mono" style="font-size:12px; color:var(--muted); margin-top:4px;" id="kpi-host-groups-sub">Loading...</div>
+  </div>
+</div>
+
+{% if user.role == 'admin' %}
+<div id="host-form-panel" class="card" style="display:none; margin-bottom:16px; border-color:var(--accent);">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <h2 style="margin:0;">Register Agent Host</h2>
+      <button type="button" class="btn btn-sm" onclick="openDeploymentHelpModal()">? Deployment Flow</button>
+    </div>
+    <button type="button" class="btn btn-sm" onclick="closeAddHostForm()">Close</button>
+  </div>
+  {% if ca_initialized %}
+  <div id="add-host-ca-note" class="alert" style="margin-bottom:10px;">Root CA が有効です。Direct モードでは導入スクリプト実行時にホスト用証明書と <code>ca.crt</code> が自動発行・配置され、mTLS で接続されます。</div>
+  {% endif %}
+  <div id="host-msg"></div>
+  <form id="add-host-form" onsubmit="return submitHost(event)">
+    <div class="form-row">
+      <div class="field" style="flex:1; min-width:160px;">
+        <label>Display Name</label>
+        <input name="name" placeholder="web-01" required>
+      </div>
+      <div class="field" style="flex:1; min-width:200px;">
+        <label>Connection Mode</label>
+        <select name="connection_mode" id="add-host-mode" onchange="toggleAddHostMode(this.value)">
+          <option value="direct" selected>Direct (Server &rarr; Agent)</option>
+          <option value="reverse">Reverse (Agent &rarr; {{ reverse_server_url }})</option>
+        </select>
+      </div>
+      <div class="field" id="add-host-endpoint-field" style="flex:2; min-width:220px;">
+        <label>Agent Endpoint URL</label>
+        <input name="endpoint_url" id="add-host-endpoint-input" value="https://:9094" placeholder="{{ 'https://10.0.0.5:9094' if ca_initialized else 'http://127.0.0.1:9094 or https://10.0.0.5:9094' }}" oninput="checkEndpointReverseHint()" required>
+      </div>
+    </div>
+    <div id="add-host-reverse-hint" class="alert" style="display:none; margin-bottom:10px; align-items:center; justify-content:space-between; gap:10px;">
+      <span>グローバル IP / FQDN が指定されています。ポート開放不要な <strong>Reverse モード</strong>（エージェントから <code>{{ reverse_server_url }}</code> へ接続）を推奨します。</span>
+      <button type="button" class="btn btn-sm btn-primary" onclick="switchAddHostToReverse()">Switch to Reverse</button>
+    </div>
+    <div id="add-host-reverse-box" style="display:none; margin-bottom:10px; padding:10px 12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px;">
+      <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+        <strong>Reverse モード:</strong> エージェントはローカルポート（9094）を待ち受けず、<code class="mono">{{ reverse_server_url }}</code> へアウトバウンド WebSocket 接続します（Endpoint URL は空欄になります）。
+      </div>
+      <div class="form-row" style="margin-bottom:0;">
+        <div class="field" style="flex:1; min-width:240px;">
+          <label>HTTP/HTTPS Proxy URL (optional)</label>
+          <input name="proxy_url" placeholder="http://proxy.example.local:8080 (空欄なら環境変数 HTTPS_PROXY / 直接接続)">
+        </div>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field" id="add-host-direct-ips" style="flex:2; min-width:200px;">
+        <label>Allowed Server IPs (CIDR, comma separated)</label>
+        <input name="allowed_ips" value="{{ default_allowed_ips }}" placeholder="192.168.1.10/32 (管理サーバIP)">
+      </div>
+      <div class="field" style="flex:1; min-width:120px;">
+        <label>Console User</label>
+        <input name="console_user" placeholder="ubuntu">
+      </div>
+      <div class="field" style="width:100px;">
+        <label>Poll (sec)</label>
+        <input name="poll_interval_sec" type="number" value="15" min="5" max="3600">
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field" style="flex:1;">
+        <label>Tags (comma separated)</label>
+        <input name="tags" placeholder="prod, ubuntu">
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field" style="flex:1;">
+        <label>Groups <span style="color:var(--muted); font-weight:normal;">(複数選択可 / 未選択時は Unassigned Group に自動参加)</span></label>
+        <div id="add-host-groups-wrap">
+          <div style="font-size:12px; color:var(--muted); padding:6px 10px;">Loading groups...</div>
+        </div>
+      </div>
+    </div>
+    <details id="host-adv-details" style="margin:8px 0 12px 0;">
+      <summary style="cursor:pointer; font-size:13px; color:var(--muted);">Advanced Options (手動トークン / Listen 上書き / TLS ピニング)</summary>
+      <div style="padding-top:10px;">
+        <div class="form-row">
+          <div class="field" id="add-host-adv-listen" style="flex:1;">
+            <label>Listen Address (optional override)</label>
+            <input name="listen_addr" placeholder="auto (0.0.0.0:9094 or 127.0.0.1:9094)">
+          </div>
+          <div class="field" style="flex:1;">
+            <label>Manual Agent API Token (optional)</label>
+            <input name="api_token" type="password" placeholder="空欄なら自動生成して導入トークンを発行">
+          </div>
+        </div>
+        <div class="form-row" id="add-host-adv-tls">
+          <div class="field" style="flex:2;">
+            <label>TLS Fingerprint (optional SHA-256 hex)</label>
+            <input name="tls_fingerprint" placeholder="leave empty when using Root CA">
+          </div>
+          <label style="display:flex; gap:6px; align-items:center; font-size:13px; margin-top:18px;">
+            <input type="checkbox" name="tls_verify" checked> Verify TLS Certificate
+          </label>
+        </div>
+      </div>
+    </details>
+    <div class="form-row" style="margin-bottom:0; justify-content:flex-end;">
+      <button type="button" class="btn" onclick="closeAddHostForm()">Cancel</button>
+      <button type="submit" class="btn btn-primary">Register &amp; Issue Install Token</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+
+<div id="host-status-cards-panel" class="card" style="margin-bottom: 16px;">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+    <h2 style="margin:0;">Host Online / Offline Status</h2>
+    <div class="status-filter-pills" id="host-status-filter-pills">
+      <button type="button" class="status-filter-btn active" data-status-filter="all" onclick="filterHostStatusCards('all')">All (-)</button>
+      <button type="button" class="status-filter-btn" data-status-filter="online" onclick="filterHostStatusCards('online')">Online (-)</button>
+      <button type="button" class="status-filter-btn" data-status-filter="offline" onclick="filterHostStatusCards('offline')">Offline (-)</button>
+      <button type="button" class="status-filter-btn" data-status-filter="pending" onclick="filterHostStatusCards('pending')">Pending (-)</button>
+    </div>
+  </div>
+  <div id="host-attn-active-bar" class="host-attn-active-bar" style="display:none;">
+    <span id="host-attn-active-text"></span>
+    <button type="button" class="btn btn-sm" onclick="clearHostAttentionFilter()">Show All Hosts</button>
+  </div>
+  <div id="host-status-loading" style="color:var(--muted); font-size:13px;">Loading host statuses...</div>
+  <div class="host-status-grid" id="host-status-grid" style="display:none;"></div>
+  <div id="host-status-cards-empty" style="display:none; color:var(--muted); font-size:13px;">該当するステータスのホストはありません。</div>
+  <div id="host-status-no-hosts" style="display:none; color:var(--muted); font-size:13px;">まだホストが登録されていません。右上の <strong>+ Add Host</strong> からホストを追加してください。</div>
+</div>
+
+<details id="agent-fleet-accordion" class="card accordion-card" style="margin-bottom: 20px;">
+  <summary class="accordion-summary">
+    <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+      <span class="accordion-chevron" aria-hidden="true">&#9656;</span>
+      <div>
+        <h2 style="margin:0 0 2px;">Agent Binary &amp; Fleet Update</h2>
+        <div style="font-size:12px; color:var(--muted);">
+          Linux x86_64 (<code>amd64</code>) および Raspberry Pi 4 (<code>arm64</code> / <code>arm</code>) のバイナリ生成・一斉更新を管理します。
+        </div>
+      </div>
+    </div>
+    <div id="agent-bins-summary-badges" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+      <span class="badge badge-unknown">Loading...</span>
+    </div>
+  </summary>
+
+  <div class="accordion-body">
+    {% if user.role == 'admin' %}
+    <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+      <label style="display:flex; gap:5px; align-items:center; font-size:12px; color:var(--muted);">
+        Concurrency:
+        <select id="upd-concurrency" style="padding:3px 6px;">
+          <option value="1">1</option>
+          <option value="3" selected>3</option>
+          <option value="5">5</option>
+          <option value="10">10</option>
+        </select>
+      </label>
+      <label style="display:flex; gap:5px; align-items:center; font-size:12px; color:var(--muted);">
+        <input type="checkbox" id="upd-force"> Force (include up-to-date)
+      </label>
+      <button type="button" class="btn btn-sm" onclick="selectOutdatedHosts()">Select Outdated</button>
+      <button type="button" id="btn-upd-selected" class="btn btn-sm" onclick="startBulkUpdate('selected')">Update Selected</button>
+      <button type="button" id="btn-upd-outdated" class="btn btn-primary btn-sm" data-bin-exists="false" onclick="startBulkUpdate('outdated')" disabled>Update All Outdated</button>
+      <button type="button" id="btn-upd-config-all" class="btn btn-primary btn-sm" style="display:none;" onclick="startBulkUpdate('all')">Apply Config to All Online</button>
+    </div>
+
+    <details id="fleet-config-override-details" style="margin-bottom:12px; padding:10px 12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px;">
+      <summary style="cursor:pointer; font-size:13px; font-weight:600;">Config Override Options (Optional)</summary>
+      <div style="padding-top:10px;">
+        <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center; margin-bottom:10px;">
+          <label style="display:flex; gap:6px; align-items:center; font-size:12px; cursor:pointer;">
+            <input type="checkbox" id="upd-skip-binary" onchange="onFleetSkipBinaryToggle()">
+            <span><strong>Config Only</strong> (skip binary upload)</span>
+          </label>
+          <label style="display:flex; gap:6px; align-items:center; font-size:12px; cursor:pointer;">
+            <input type="checkbox" id="upd-sync-host-config">
+            <span>Sync each host's DB settings (<code>console_user</code> / <code>proxy_url</code>)</span>
+          </label>
+        </div>
+        <div style="font-size:11px; color:var(--muted); margin-bottom:8px;">
+          バイナリ更新後に続けて設定を上書き（または設定のみ上書き＋再起動）します。空欄・Keep current の項目はエージェント側既存値を維持し、<code>api_token</code> は変更しません。
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1; min-width:140px;">
+            <label>Console Enabled</label>
+            <select id="upd-cfg-console-enabled">
+              <option value="">(Keep current)</option>
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
+            </select>
+          </div>
+          <div class="field" style="flex:1; min-width:140px;">
+            <label>Console User</label>
+            <input id="upd-cfg-console-user" maxlength="64" placeholder="Keep current">
+          </div>
+          <div class="field" style="flex:1; min-width:170px;">
+            <label>Console Allowed Users (comma)</label>
+            <input id="upd-cfg-console-allowed-users" placeholder="Keep current (e.g. root, sysadmin)">
+          </div>
+          <div class="field" style="flex:1; min-width:140px;">
+            <label>Console Shell</label>
+            <input id="upd-cfg-console-shell" maxlength="256" placeholder="Keep current (/bin/bash)">
+          </div>
+        </div>
+        <div class="form-row" style="margin-bottom:0;">
+          <div class="field" style="flex:1; min-width:200px;">
+            <label>SBOM Scan Paths (comma-separated)</label>
+            <input id="upd-cfg-sbom-paths" placeholder="Keep current (e.g. /home, /opt, /srv)">
+          </div>
+          <div class="field" style="flex:1; min-width:200px;">
+            <label>Logs Allowed Paths (comma-separated)</label>
+            <input id="upd-cfg-logs-paths" placeholder="Keep current">
+          </div>
+        </div>
+      </div>
+    </details>
+    {% endif %}
+
+    <table style="margin-bottom:12px;">
+      <thead>
+        <tr><th>Arch</th><th>Target</th><th>Status</th><th>Version</th><th>SHA-256</th><th>Size / Built</th><th>Download</th></tr>
+      </thead>
+      <tbody id="agent-bins-tbody">
+        <tr><td colspan="7" style="color:var(--muted);">Loading binaries...</td></tr>
+      </tbody>
+    </table>
+
+    {% if user.role == 'admin' %}
+    <form id="build-agent-form" onsubmit="return buildAgentBinaries(event)" style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:10px 12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px;">
+      <strong style="font-size:13px;">Build Agent Binaries:</strong>
+      <span id="build-arch-checkboxes" style="display:inline-flex; gap:10px; flex-wrap:wrap;">
+        <label style="display:flex; gap:4px; align-items:center; font-size:12px;"><input type="checkbox" class="build-arch-cb" value="amd64" checked> <span class="mono">amd64</span></label>
+        <label style="display:flex; gap:4px; align-items:center; font-size:12px;"><input type="checkbox" class="build-arch-cb" value="arm64" checked> <span class="mono">arm64</span></label>
+        <label style="display:flex; gap:4px; align-items:center; font-size:12px;"><input type="checkbox" class="build-arch-cb" value="arm" checked> <span class="mono">arm</span></label>
+      </span>
+      <label style="display:flex; gap:6px; align-items:center; font-size:12px; color:var(--muted);">
+        Version:
+        <input id="build-version" value="0.1.0" pattern="[0-9A-Za-z._+\-]{1,64}" style="width:110px; padding:3px 6px;" required>
+      </label>
+      <button type="submit" id="btn-build-agent" class="btn btn-primary btn-sm">Build</button>
+      <span id="build-agent-status" class="mono" style="font-size:12px; color:var(--muted);"></span>
+    </form>
+    {% endif %}
+
+    <div id="update-job-msg" style="margin-top:8px;"></div>
+    <div id="update-job-panel" style="display:none; margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+        <div>
+          <strong>Update Job <span class="mono" id="upd-job-id"></span></strong>
+          <span id="upd-job-status" class="badge" style="margin-left:6px;"></span>
+          <span class="mono" id="upd-job-summary" style="color:var(--muted); margin-left:8px;"></span>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="btn btn-sm" onclick="loadHostsOverview({manual: true})">Refresh Hosts</button>
+          <button type="button" class="btn btn-sm" onclick="document.getElementById('update-job-panel').style.display='none'">Hide</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Host</th><th>Status</th><th>Version</th><th>SHA-256</th><th>Message</th></tr>
+        </thead>
+        <tbody id="upd-job-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</details>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+    <h2 style="margin:0;">Registered Hosts</h2>
+    {% if user.role == 'admin' %}
+    <button type="button" class="btn btn-sm" onclick="openManageGroupsModal()">Manage Groups</button>
+    {% endif %}
+  </div>
+
+  <div class="tabs" id="host-group-tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-group-tab="all" onclick="switchHostGroupTab('all')">
+      All <span class="tab-count">-</span>
+    </button>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        {% if user.role == 'admin' %}<th style="width:28px;"><input type="checkbox" id="select-all-hosts" onchange="toggleSelectAllHosts(this.checked)"></th>{% endif %}
+        <th>Name</th>
+        <th>Endpoint</th>
+        <th>Status</th>
+        <th>Uptime</th>
+        <th>OS / Kernel</th>
+        <th>OS Updates</th>
+        <th>Agent</th>
+        <th>Console</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody id="hosts-tbody">
+      <tr><td colspan="{{ 10 if user.role == 'admin' else 9 }}" style="color:var(--muted);">Loading hosts...</td></tr>
+    </tbody>
+  </table>
+</div>
+
+{% if user.role == 'admin' %}
+<div id="manage-groups-modal" class="modal-backdrop" onclick="if (event.target === this) closeManageGroupsModal()">
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <h3>Manage Host Groups</h3>
+      <button type="button" class="btn btn-sm" onclick="closeManageGroupsModal()">Close</button>
+    </div>
+    <div id="group-mgmt-msg"></div>
+    <form id="create-group-form" onsubmit="return createHostGroup(event)" style="margin-bottom:14px; padding:10px 12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px;">
+      <div class="form-row" style="margin-bottom:0;">
+        <div class="field" style="flex:1; min-width:150px;">
+          <label>New Group Name</label>
+          <input name="name" placeholder="Production / Web / DB" maxlength="128" required>
+        </div>
+        <div class="field" style="flex:2; min-width:180px;">
+          <label>Description (optional)</label>
+          <input name="description" placeholder="Optional note" maxlength="500">
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Add Group</button>
+      </div>
+    </form>
+    <table>
+      <thead>
+        <tr>
+          <th>Group Name</th>
+          <th>Description</th>
+          <th style="width:60px;">Hosts</th>
+          <th style="width:130px;">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="manage-groups-tbody">
+        <tr><td colspan="4" style="color:var(--muted);">Loading groups...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div id="edit-host-groups-modal" class="modal-backdrop" onclick="if (event.target === this) closeHostGroupsModal()">
+  <div class="modal-dialog" style="width:min(480px, 100%);">
+    <div class="modal-header">
+      <h3>Edit Groups: <span id="edit-hg-host-name"></span></h3>
+      <button type="button" class="btn btn-sm" onclick="closeHostGroupsModal()">Close</button>
+    </div>
+    <div id="edit-hg-msg"></div>
+    <p style="font-size:12px; color:var(--muted); margin-top:0;">
+      複数グループを選択できます。すべて外して保存すると <strong>Unassigned Group</strong> に自動的に移動します。
+    </p>
+    <form id="edit-host-groups-form" onsubmit="return submitHostGroupsEdit(event)">
+      <input type="hidden" id="edit-hg-host-id">
+      <div id="edit-hg-groups-wrap"></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" class="btn btn-sm" onclick="closeHostGroupsModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm">Save Groups</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="enroll-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="enroll-modal-title" onclick="if (event.target === this) closeEnrollModal()">
+  <div class="modal-dialog" style="width:min(720px, 100%); border-color:#3b82f6;">
+    <div class="modal-header">
+      <h3 id="enroll-modal-title">Agent Enrollment Command: <span id="enroll-host-name"></span></h3>
+      <button type="button" class="btn btn-sm" onclick="closeEnrollModal()">Close</button>
+    </div>
+    <p id="enroll-ca-note" style="color:var(--muted); margin:0 0 12px 0;"></p>
+    <div style="margin-bottom:10px;">
+      <span style="font-size:12px; color:var(--muted);">Enrollment Token (valid until <span id="enroll-expires"></span>, one-time use):</span>
+      <div class="mono" id="enroll-token" style="background:var(--bg); padding:6px 10px; border-radius:6px; margin-top:4px; word-break:break-all;"></div>
+    </div>
+    <div style="margin-bottom:10px;">
+      <label for="enroll-host-select" style="display:block; font-size:12px; color:var(--muted); margin-bottom:4px;">Server Hostname:</label>
+      <select id="enroll-host-select" onchange="updateEnrollModalCommand()" style="width:100%; max-width:360px;">
+        {% for opt in enrollment_host_options %}
+        <option value="{{ opt.url }}">{{ opt.host }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="margin-bottom:10px;">
+      <span style="font-size:12px; color:var(--muted);">Run on the target host:</span>
+      <div style="display:flex; gap:8px; align-items:stretch; margin-top:4px;">
+        <pre class="mono" id="enroll-cmd" style="flex:1; background:var(--bg); padding:10px; border-radius:6px; overflow:auto; margin:0; white-space:pre-wrap; word-break:break-all;"></pre>
+        <button type="button" id="enroll-copy-btn" class="btn btn-primary" onclick="copyEnrollCmd(this)">Copy</button>
+      </div>
+    </div>
+    <div style="font-size:12px; color:var(--muted);">
+      <div>管理サーバが自己署名 HTTPS の場合は <code>curl -fsSLk ... | sudo bash -s -- --insecure --token ...</code> を使用してください。</div>
+      <div id="enroll-proxy-hint" style="margin-top:4px;"></div>
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+      <button type="button" class="btn btn-sm" onclick="loadHostsOverview({manual: true}); closeEnrollModal();">Refresh List</button>
+      <button type="button" class="btn btn-sm" onclick="closeEnrollModal()">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="edit-host-conn-modal" class="modal-backdrop" role="dialog" aria-modal="true" onclick="if (event.target === this) closeEditHostConnModal()">
+  <div class="modal-dialog" style="width:min(540px, 100%);">
+    <div class="modal-header">
+      <h3>Edit Connection: <span id="edit-hc-host-name"></span></h3>
+      <button type="button" class="btn btn-sm" onclick="closeEditHostConnModal()">Close</button>
+    </div>
+    <div id="edit-hc-msg"></div>
+    <form id="edit-host-conn-form" onsubmit="return submitEditHostConn(event, false)">
+      <input type="hidden" id="edit-hc-host-id">
+      <div class="form-row">
+        <div class="field" style="flex:1;">
+          <label>Connection Mode</label>
+          <select id="edit-hc-mode" onchange="toggleEditHostConnMode()">
+            <option value="direct">Direct (Server &rarr; Agent)</option>
+            <option value="reverse">Reverse (Agent &rarr; {{ reverse_server_url }})</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row" id="edit-hc-endpoint-row">
+        <div class="field" style="flex:1;">
+          <label>Agent Endpoint URL</label>
+          <input id="edit-hc-endpoint" placeholder="https://192.168.1.20:9094">
+        </div>
+      </div>
+      <div id="edit-hc-reverse-note" class="alert" style="display:none; font-size:12px; margin-bottom:10px;">
+        <strong>Reverse モード</strong>へ切り替えると <code>endpoint_url</code> は空欄にクリアされ、エージェント側は待受ポート（9094）を閉じます。切替後、対象ホストで <strong>Install Script</strong> を再実行してください。
+      </div>
+      <div id="edit-hc-proxy-section" style="display:none; margin-bottom:12px; padding:10px 12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px;">
+        <div class="field" style="margin-bottom:8px;">
+          <label>HTTP/HTTPS Proxy URL (optional)</label>
+          <input id="edit-hc-proxy" placeholder="http://proxy.example.local:8080 (変更しない場合は空欄)">
+          <div id="edit-hc-proxy-current" class="mono" style="font-size:11px; color:var(--muted); margin-top:4px;"></div>
+        </div>
+        <label style="display:flex; gap:6px; align-items:center; font-size:12px; color:var(--muted);">
+          <input type="checkbox" id="edit-hc-clear-proxy"> Clear configured Proxy URL
+        </label>
+      </div>
+      <div class="form-row" style="margin-bottom:12px;">
+        <div class="field" style="flex:1;">
+          <label>Console User</label>
+          <input id="edit-hc-console-user" placeholder="root or sysadmin">
+          <div style="font-size:11px; color:var(--muted); margin-top:3px;">Remote Console 実行ユーザー（空欄だと root 実行エージェントでコンソール接続不可）</div>
+        </div>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="closeEditHostConnModal()">Cancel</button>
+        <button type="submit" class="btn btn-sm">Save</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="submitEditHostConn(event, true)">Save &amp; Install Script</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="deployment-help-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="deployment-help-title" onclick="if (event.target === this) closeDeploymentHelpModal()">
+  <div class="modal-dialog" style="width:min(640px, 100%);">
+    <div class="modal-header">
+      <h3 id="deployment-help-title">Agent Deployment Flow</h3>
+      <button type="button" class="btn btn-sm" onclick="closeDeploymentHelpModal()">Close</button>
+    </div>
+    <p style="color: var(--muted); margin-top: 0;">Register Agent Host フォームでホストを登録すると、専用トークン付きのワンライナー導入コマンドが発行されます。</p>
+    <ol style="padding-left:18px; line-height:1.7; margin-top:0;">
+      <li>Register Agent Host フォームに <strong>Display Name</strong> と <strong>Agent Endpoint URL</strong>（必要に応じて管理サーバの IP/CIDR）を入力して登録します。</li>
+      <li>発行された <code>curl ... | sudo bash -s -- --token ...</code> を対象ホストで実行します。</li>
+      <li>バイナリ配置・{% if ca_initialized %}CA 証明書とホスト用証明書の自動発行/配置・{% endif %}<code>config.yaml</code> 生成・<code>systemd</code> 起動・疎通確認が自動完了します。</li>
+    </ol>
+    <p style="font-size:13px; color:var(--muted);">既存ホストの再導入・証明書更新は一覧の <strong>Install Script</strong> ボタンから専用トークンを再発行できます。</p>
+    <div id="deployment-help-bins"></div>
+    <div style="display:flex; justify-content:flex-end;">
+      <button type="button" class="btn btn-sm" onclick="closeDeploymentHelpModal()">Close</button>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+const IS_ADMIN = {{ 'true' if user.role == 'admin' else 'false' }};
+const CAN_OPERATE = {{ 'true' if user.role in ('admin', 'operator') else 'false' }};
+const REVERSE_SERVER_URL = {{ reverse_server_url | tojson }};
+const ENROLLMENT_HOST_OPTIONS = {{ enrollment_host_options | tojson }};
+const INITIAL_ATTENTION = {{ initial_attention | tojson }};
+const ATTENTION_LABELS = {{ attention_labels | tojson }};
+const INITIAL_FILTER = {{ initial_filter | tojson }};
+const CPU_BAND_LABELS = {{ cpu_band_labels | tojson }};
+const AUTO_REFRESH_MS = 15000;
+
+let _enrollModalState = null;
+let _activeHostGroupTab = 'all';
+let _activeStatusFilter = 'all';
+let _activeAttentionFilter = '';
+let _activeChartFilter = null;
+let _hostsOverview = null;
+let _hostsById = {};
+let _hostGroups = [];
+let _selectedHostIds = new Set();
+let _hostsLoadGen = 0;
+let _hostsAutoTimer = null;
+let _initialUpdateJobChecked = false;
+let _buildVersionInitialized = false;
+let _skipBinaryInitialized = false;
+let updatePollTimer = null;
+
+function formatUptime(seconds) {
+  if (seconds === null || seconds === undefined || seconds < 0) return '-';
+  const total = Math.floor(Number(seconds));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m`;
+  return `${secs}s`;
+}
+
+function formatStatusDuration(sec) {
+  const total = Math.max(0, Math.floor(sec));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m`;
+  return `${secs}s`;
+}
+
+function formatDurationSince(iso) {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  return formatStatusDuration((Date.now() - ms) / 1000);
+}
+
+function fmtUtcHm(iso) {
+  if (!iso) return '';
+  return String(iso).slice(11, 16) + ' UTC';
+}
+
+function fmtUtcDateTime(iso) {
+  if (!iso) return '';
+  return String(iso).replace('T', ' ').slice(0, 16) + ' UTC';
+}
+
+function _matchesAttention(attnsStr, key) {
+  if (!key) return true;
+  const list = (attnsStr || '').split(',').filter(Boolean);
+  if (key === 'any') return list.length > 0;
+  return list.includes(key);
+}
+
+const _FILTER_QUERY_KEYS = [
+  'attention',
+  'status',
+  'os',
+  'arch',
+  'cpu_band',
+  'ecosystem',
+  'cve_severity',
+  'host_id',
+  'sbom',
+  'cve',
+  'os_updates',
+  'exclude',
+];
+
+function _syncFilterUrl({attention = '', status = 'all', chartFilter = null} = {}) {
+  try {
+    const url = new URL(window.location.href);
+    _FILTER_QUERY_KEYS.forEach(k => url.searchParams.delete(k));
+    if (attention) {
+      url.searchParams.set('attention', attention);
+    } else if (chartFilter && chartFilter.type) {
+      url.searchParams.set(chartFilter.type, chartFilter.value || '');
+      (chartFilter.exclude || []).forEach(v => {
+        if (v) url.searchParams.append('exclude', v);
+      });
+    } else if (status && status !== 'all') {
+      url.searchParams.set('status', status);
+    }
+    history.replaceState(null, '', url.pathname + url.search + url.hash);
+  } catch (_) {}
+}
+
+function _requiresSbomCveData(filter) {
+  return !!(filter && ['ecosystem', 'cve_severity', 'sbom', 'cve'].includes(filter.type));
+}
+
+function _matchesChartFilter(host, filter) {
+  if (!filter || !filter.type) return true;
+  if (!host) return false;
+  const excludes = Array.isArray(filter.exclude) ? filter.exclude : [];
+  switch (filter.type) {
+    case 'os':
+      return filter.value === '__other__'
+        ? !excludes.includes(host.os_label || 'Unknown')
+        : (host.os_label || 'Unknown') === filter.value;
+    case 'arch':
+      return filter.value === '__other__'
+        ? !excludes.includes(host.arch_label || 'Unknown')
+        : (host.arch_label || 'Unknown') === filter.value;
+    case 'cpu_band':
+      return (host.cpu_band || 'no_data') === filter.value;
+    case 'ecosystem': {
+      const ecos = Array.isArray(host.sbom_ecosystems) ? host.sbom_ecosystems : [];
+      if (filter.value === '__other__') {
+        return ecos.some(e => !excludes.includes(e));
+      }
+      return ecos.includes(filter.value);
+    }
+    case 'cve_severity': {
+      const sevs = Array.isArray(host.cve_severities) ? host.cve_severities : [];
+      return sevs.includes(filter.value);
+    }
+    case 'host_id':
+      return host.id === filter.value;
+    case 'sbom':
+      return Number(host.sbom_count || 0) > 0 && !excludes.includes(host.id);
+    case 'cve':
+      return Number(host.cve_count || 0) > 0 && !excludes.includes(host.id);
+    case 'os_updates': {
+      const ou = host.os_updates || {};
+      if (filter.value === 'security') return Number(ou.security_updates || 0) > 0;
+      if (filter.value === 'reboot') return !!ou.reboot_required;
+      return Number(ou.total_updates || 0) > 0;
+    }
+    default:
+      return true;
+  }
+}
+
+function _formatChartFilterLabel(filter) {
+  if (!filter || !filter.type) return '';
+  switch (filter.type) {
+    case 'os':
+      return `OS: ${filter.value === '__other__' ? 'Other' : filter.value}`;
+    case 'arch':
+      return `ARCH: ${filter.value === '__other__' ? 'Other' : filter.value}`;
+    case 'cpu_band':
+      return `CPU Usage: ${CPU_BAND_LABELS[filter.value] || filter.value}`;
+    case 'ecosystem':
+      return `SBOM Ecosystem: ${filter.value === '__other__' ? 'Other' : filter.value}`;
+    case 'cve_severity':
+      return `CVE Severity: ${filter.value}`;
+    case 'host_id': {
+      const h = _hostsById[filter.value];
+      return `Host: ${h ? h.name : filter.value}`;
+    }
+    case 'sbom':
+      return 'SBOM Packages: Other Hosts';
+    case 'cve':
+      return 'CVEs: Other Hosts';
+    case 'os_updates':
+      if (filter.value === 'security') return 'OS Updates: Security Available';
+      if (filter.value === 'reboot') return 'OS Updates: Reboot Required';
+      return 'OS Updates: Pending Updates';
+    default:
+      return `${filter.type}: ${filter.value}`;
+  }
+}
+
+function renderHostSummary(s, cveLoaded) {
+  if (!s) return;
+  const onlineEl = document.getElementById('kpi-hosts-online');
+  const onlineSub = document.getElementById('kpi-hosts-online-sub');
+  if (onlineEl) onlineEl.textContent = `${s.online} / ${s.total}`;
+  if (onlineSub) onlineSub.textContent = `online:${s.online} offline:${s.offline} pending:${s.pending}`;
+
+  const agentEl = document.getElementById('kpi-agent-status');
+  const agentSub = document.getElementById('kpi-agent-status-sub');
+  if (agentEl) {
+    if (s.agent_outdated > 0) {
+      agentEl.textContent = `${s.agent_outdated} Outdated`;
+      agentEl.style.color = '#fbbf24';
+    } else if (s.online > 0 && s.built_bins === 0) {
+      agentEl.textContent = 'No Binary';
+      agentEl.style.color = '#fbbf24';
+    } else {
+      agentEl.textContent = 'All Latest';
+      agentEl.style.color = '#4ade80';
+    }
+  }
+  if (agentSub) {
+    agentSub.textContent = `latest:${s.agent_latest} outdated:${s.agent_outdated} bins:${s.built_bins}/${s.total_bins}`;
+  }
+
+  const cveEl = document.getElementById('kpi-host-cve');
+  const cveSub = document.getElementById('kpi-host-cve-sub');
+  if (cveEl && cveSub) {
+    if (!cveLoaded || s.crit_high_cves === null || s.crit_high_cves === undefined) {
+      cveEl.textContent = '...';
+      cveEl.style.color = 'var(--muted)';
+      cveSub.textContent = 'Loading CVE stats...';
+    } else {
+      cveEl.textContent = String(s.crit_high_cves);
+      cveEl.style.color = s.crit_high_cves > 0 ? '#f87171' : '#4ade80';
+      cveSub.textContent = `crit:${s.crit_cves} high:${s.high_cves} across ${s.vuln_hosts} hosts`;
+    }
+  }
+
+  const grpEl = document.getElementById('kpi-host-groups');
+  const grpSub = document.getElementById('kpi-host-groups-sub');
+  if (grpEl) grpEl.textContent = String(s.total_groups);
+  if (grpSub) grpSub.textContent = `custom:${s.custom_groups} unassigned:${s.unassigned_hosts} console:${s.console_enabled}`;
+}
+
+function renderStatusFilterPills(s, ac) {
+  const pills = document.getElementById('host-status-filter-pills');
+  if (!pills || !s) return;
+  const counts = ac || {};
+  let html = `
+    <button type="button" class="status-filter-btn" data-status-filter="all" onclick="filterHostStatusCards('all')">All (${s.total})</button>
+    <button type="button" class="status-filter-btn" data-status-filter="online" onclick="filterHostStatusCards('online')">Online (${s.online})</button>
+    <button type="button" class="status-filter-btn" data-status-filter="offline" onclick="filterHostStatusCards('offline')">Offline (${s.offline})</button>
+    <button type="button" class="status-filter-btn" data-status-filter="pending" onclick="filterHostStatusCards('pending')">Pending (${s.pending})</button>
+  `;
+  if ((counts.any || 0) > 0) {
+    html += `<button type="button" class="status-filter-btn attn-filter sev-warning" data-attention-filter="any" onclick="filterHostAttention('any')">Attention (${counts.any})</button>`;
+    if ((counts.raid_smart || 0) > 0) {
+      html += `<button type="button" class="status-filter-btn attn-filter sev-critical" data-attention-filter="raid_smart" onclick="filterHostAttention('raid_smart')">RAID/SMART (${counts.raid_smart})</button>`;
+    }
+    if ((counts.ceph || 0) > 0) {
+      html += `<button type="button" class="status-filter-btn attn-filter sev-warning" data-attention-filter="ceph" onclick="filterHostAttention('ceph')">Ceph (${counts.ceph})</button>`;
+    }
+    if ((counts.docker_unhealthy || 0) > 0) {
+      html += `<button type="button" class="status-filter-btn attn-filter sev-warning" data-attention-filter="docker_unhealthy" onclick="filterHostAttention('docker_unhealthy')">Docker Unhealthy (${counts.docker_unhealthy})</button>`;
+    }
+    if ((counts.critical_cve || 0) > 0) {
+      html += `<button type="button" class="status-filter-btn attn-filter sev-critical" data-attention-filter="critical_cve" onclick="filterHostAttention('critical_cve')">Critical CVE (${counts.critical_cve})</button>`;
+    }
+    if ((counts.outdated_agent || 0) > 0) {
+      html += `<button type="button" class="status-filter-btn attn-filter sev-warning" data-attention-filter="outdated_agent" onclick="filterHostAttention('outdated_agent')">Outdated Agent (${counts.outdated_agent})</button>`;
+    }
+  }
+  if ((s.os_updates_pending_hosts || 0) > 0) {
+    html += `<button type="button" class="status-filter-btn" data-osupd-filter="pending" onclick="filterHostsByChart({type:'os_updates',value:'pending',exclude:[]})">OS Updates (${s.os_updates_pending_hosts})</button>`;
+  }
+  if ((s.os_updates_security_hosts || 0) > 0) {
+    html += `<button type="button" class="status-filter-btn attn-filter sev-warning" data-osupd-filter="security" onclick="filterHostsByChart({type:'os_updates',value:'security',exclude:[]})">Security Updates (${s.os_updates_security_hosts})</button>`;
+  }
+  if ((s.os_updates_reboot_hosts || 0) > 0) {
+    html += `<button type="button" class="status-filter-btn attn-filter sev-warning" data-osupd-filter="reboot" onclick="filterHostsByChart({type:'os_updates',value:'reboot',exclude:[]})">Reboot Required (${s.os_updates_reboot_hosts})</button>`;
+  }
+  pills.innerHTML = html;
+}
+
+function renderHostStatusCards(hosts) {
+  const loadingEl = document.getElementById('host-status-loading');
+  const gridEl = document.getElementById('host-status-grid');
+  const noHostsEl = document.getElementById('host-status-no-hosts');
+  if (loadingEl) loadingEl.style.display = 'none';
+
+  if (!hosts || hosts.length === 0) {
+    if (gridEl) { gridEl.style.display = 'none'; gridEl.innerHTML = ''; }
+    if (noHostsEl) noHostsEl.style.display = 'block';
+    return;
+  }
+  if (noHostsEl) noHostsEl.style.display = 'none';
+  if (!gridEl) return;
+
+  const sorted = [...hosts].sort((a, b) => {
+    const r = (a.status_card_rank ?? 4) - (b.status_card_rank ?? 4);
+    if (r !== 0) return r;
+    return (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase());
+  });
+
+  gridEl.innerHTML = sorted.map(h => {
+    const cardStatus = h.card_status || 'pending';
+    const attns = h.attentions || [];
+    const attnKeys = attns.map(a => a.key);
+    const hasCrit = attns.some(a => a.severity === 'critical');
+    const hasWarn = !hasCrit && attns.length > 0;
+    const extraBadges = attns.filter(a => a.key !== 'offline').map(ab => ({
+      severity: ab.severity,
+      label: ab.label,
+      detail: ab.detail,
+    }));
+    const ou = h.os_updates || {};
+    if (Number(ou.security_updates || 0) > 0) {
+      extraBadges.push({
+        severity: 'warning',
+        label: `Sec Upd ${ou.security_updates}`,
+        detail: `${ou.total_updates} upgradable (${ou.security_updates} security)`,
+      });
+    } else if (Number(ou.total_updates || 0) > 0) {
+      extraBadges.push({
+        severity: 'info',
+        label: `Upd ${ou.total_updates}`,
+        detail: `${ou.total_updates} upgradable packages`,
+      });
+    }
+    if (ou.reboot_required) {
+      extraBadges.push({
+        severity: 'warning',
+        label: 'Reboot Req',
+        detail: 'OS update reboot required',
+      });
+    }
+    const attnCls = cardStatus === 'online'
+      ? (hasCrit ? ' has-attn-critical' : (hasWarn ? ' has-attn-warning' : ''))
+      : '';
+    const durHtml = (h.status === 'online' || h.status === 'offline') && h.status_changed_at
+      ? `<span class="mono status-duration status-duration-${escHtml(cardStatus)}" data-status-since="${escHtml(h.status_changed_at)}" title="Since ${escHtml(fmtUtcDateTime(h.status_changed_at))}">${escHtml(formatDurationSince(h.status_changed_at))}</span>`
+      : '';
+    const subHost = h.hostname || h.endpoint_url || (h.connection_mode === 'reverse' ? 'Reverse' : '-');
+    let metricLine = '';
+    if (h.status === 'offline' && h.last_error) {
+      metricLine = `<div class="mono host-status-card-sub" style="color:#fca5a5;" title="${escHtml(h.last_error)}">${escHtml(h.last_error)}</div>`;
+    } else if (h.metric) {
+      const cpuTxt = h.metric.cpu_percent !== null && h.metric.cpu_percent !== undefined ? `${Number(h.metric.cpu_percent).toFixed(1)}%` : '-';
+      const memTxt = h.metric.mem_percent !== null && h.metric.mem_percent !== undefined ? `${Math.round(Number(h.metric.mem_percent))}%` : '-';
+      const upPart = (h.status === 'online' && h.uptime_sec !== null && h.uptime_sec !== undefined) ? ` &middot; Up ${escHtml(formatUptime(h.uptime_sec))}` : '';
+      const seenPart = h.last_seen_at ? ` &middot; ${escHtml(fmtUtcHm(h.last_seen_at))}` : '';
+      metricLine = `<div class="mono host-status-card-sub">CPU ${cpuTxt} &middot; Mem ${memTxt}${upPart}${seenPart}</div>`;
+    } else if (h.last_seen_at) {
+      const upPart = (h.status === 'online' && h.uptime_sec !== null && h.uptime_sec !== undefined) ? `Up ${escHtml(formatUptime(h.uptime_sec))} &middot; ` : '';
+      metricLine = `<div class="mono host-status-card-sub">${upPart}Last seen ${escHtml(fmtUtcDateTime(h.last_seen_at))}</div>`;
+    } else {
+      metricLine = `<div class="mono host-status-card-sub">Awaiting first check-in</div>`;
+    }
+    const badgesHtml = extraBadges.length > 0
+      ? `<div class="host-attn-badges">${extraBadges.map(ab => `<span class="host-attn-badge sev-${escHtml(ab.severity)}" title="${escHtml(ab.detail)}">${escHtml(ab.label)}</span>`).join('')}</div>`
+      : '';
+
+    return `<a href="/hosts/${encodeURIComponent(h.id)}" class="host-status-card status-${escHtml(cardStatus)}${attnCls}" data-host-id="${escHtml(h.id)}" data-status="${escHtml(cardStatus)}" data-attentions="${escHtml(attnKeys.join(','))}">
+      <div class="host-status-card-head">
+        <div class="host-status-card-name" title="${escHtml(h.name)}">
+          <span class="status-dot status-dot-${escHtml(cardStatus)}" aria-hidden="true"></span>
+          <span>${escHtml(h.name)}</span>
+        </div>
+        <div class="host-status-badge-group">
+          <span class="badge badge-${escHtml(h.status)}">${escHtml(h.status)}</span>
+          ${durHtml}
+        </div>
+      </div>
+      <div class="mono host-status-card-sub" title="${escHtml(subHost)}">${escHtml(subHost)}</div>
+      ${metricLine}
+      ${badgesHtml}
+    </a>`;
+  }).join('');
+  gridEl.style.display = '';
+}
+
+function renderAgentBinaries(data) {
+  const bins = data.agent_bins || [];
+  const builtBins = bins.filter(b => b.exists);
+  const amd64Bin = bins.find(b => b.arch === 'amd64');
+  const summaryVer = (amd64Bin && amd64Bin.version) || (builtBins[0] && builtBins[0].version) || '';
+
+  const badgesEl = document.getElementById('agent-bins-summary-badges');
+  if (badgesEl) {
+    if (builtBins.length > 0) {
+      badgesEl.innerHTML = `<span class="badge badge-online">Built ${builtBins.length}/${bins.length}</span>`
+        + (summaryVer ? `<span class="mono" style="font-size:12px; color:var(--muted);">v${escHtml(summaryVer)}</span>` : '');
+    } else {
+      badgesEl.innerHTML = `<span class="badge badge-unknown">Not built</span>`;
+    }
+  }
+
+  const tbody = document.getElementById('agent-bins-tbody');
+  if (tbody) {
+    tbody.innerHTML = bins.map(b => `<tr>
+      <td class="mono"><strong>${escHtml(b.arch)}</strong></td>
+      <td>${escHtml(b.label)}</td>
+      <td>${b.exists ? '<span class="badge badge-online">Built</span>' : '<span class="badge badge-unknown">Not built</span>'}</td>
+      <td class="mono">${escHtml(b.version || '-')}</td>
+      <td class="mono" style="color:var(--muted);" title="${escHtml(b.sha256 || '')}">${escHtml(b.sha256 ? b.sha256.slice(0, 12) : '-')}</td>
+      <td class="mono" style="color:var(--muted);">${b.exists ? `${(b.size_bytes / 1048576).toFixed(1)} MB${b.modified_at ? ' &middot; ' + escHtml(fmtUtcDateTime(b.modified_at)) : ''}` : '-'}</td>
+      <td>${b.exists ? `<a href="/downloads/${encodeURIComponent(b.filename)}" class="btn btn-sm">Download</a>` : '-'}</td>
+    </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted);">No binary targets.</td></tr>';
+  }
+
+  const outBtn = document.getElementById('btn-upd-outdated');
+  if (outBtn) {
+    outBtn.dataset.binExists = data.agent_bin_exists ? 'true' : 'false';
+  }
+  const skipCb = document.getElementById('upd-skip-binary');
+  if (skipCb && !_skipBinaryInitialized) {
+    skipCb.checked = !data.agent_bin_exists;
+    _skipBinaryInitialized = true;
+  }
+  onFleetSkipBinaryToggle();
+
+  const buildVerInput = document.getElementById('build-version');
+  if (buildVerInput && !_buildVersionInitialized && summaryVer) {
+    buildVerInput.value = summaryVer;
+    _buildVersionInitialized = true;
+  }
+
+  const helpBins = document.getElementById('deployment-help-bins');
+  if (helpBins) {
+    if (builtBins.length > 0) {
+      helpBins.innerHTML = `<div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px;">`
+        + builtBins.map(b => `<a href="/downloads/${encodeURIComponent(b.filename)}" class="btn btn-sm">Download ${escHtml(b.arch)}</a>`).join('')
+        + `</div>`;
+    } else {
+      helpBins.innerHTML = `<div class="alert">バイナリ未ビルド: <strong>Agent Binary &amp; Fleet Update</strong> 内の <strong>Build Agent Binaries</strong> または <code>make build-agent</code> を実行してください。</div>`;
+    }
+  }
+
+  const job = data.latest_update_job;
+  if (!_initialUpdateJobChecked && job && job.status === 'running') {
+    _initialUpdateJobChecked = true;
+    pollUpdateJob(job.id);
+  }
+}
+
+function renderGroupPickers(groups) {
+  const assignable = (groups || []).filter(g => !g.is_system);
+
+  const addWrap = document.getElementById('add-host-groups-wrap');
+  const addPanel = document.getElementById('host-form-panel');
+  if (addWrap && (!addPanel || addPanel.style.display === 'none')) {
+    if (assignable.length > 0) {
+      addWrap.innerHTML = `<div class="group-picker">`
+        + assignable.map(g => `<label class="group-picker-item"><input type="checkbox" class="add-host-group-cb" value="${escHtml(g.id)}"><span>${escHtml(g.name)}</span></label>`).join('')
+        + `</div>`;
+    } else {
+      addWrap.innerHTML = `<div style="font-size:12px; color:var(--muted); padding:6px 10px; background:var(--bg); border:1px dashed var(--border); border-radius:6px;">カスタムグループ未作成（自動的につくられる <strong>Unassigned Group</strong> に参加します。下の <strong>Manage Groups</strong> からグループを作成できます）</div>`;
+    }
+  }
+
+  const editModal = document.getElementById('edit-host-groups-modal');
+  const editWrap = document.getElementById('edit-hg-groups-wrap');
+  if (editWrap && (!editModal || !editModal.classList.contains('open'))) {
+    if (assignable.length > 0) {
+      editWrap.innerHTML = `<div class="group-picker" style="margin-bottom:14px;">`
+        + assignable.map(g => `<label class="group-picker-item"><input type="checkbox" class="edit-hg-cb" value="${escHtml(g.id)}"><span>${escHtml(g.name)}</span></label>`).join('')
+        + `</div>`;
+    } else {
+      editWrap.innerHTML = `<div class="alert" style="font-size:12px;">割り当て可能なグループがまだありません。先に <strong>Manage Groups</strong> からグループを作成してください。</div>`;
+    }
+  }
+
+  const mgmtModal = document.getElementById('manage-groups-modal');
+  const mgmtTbody = document.getElementById('manage-groups-tbody');
+  if (mgmtTbody && (!mgmtModal || !mgmtModal.classList.contains('open'))) {
+    mgmtTbody.innerHTML = (groups || []).map(g => `<tr>
+      <td>${g.is_system
+        ? `<strong>${escHtml(g.name)}</strong> <span class="badge badge-unknown">System</span>`
+        : `<input type="text" id="grp-name-${escHtml(g.id)}" value="${escHtml(g.name)}" maxlength="128" style="width:100%; padding:4px 6px;">`}</td>
+      <td>${g.is_system
+        ? `<span style="color:var(--muted); font-size:12px;">${escHtml(g.description || '')}</span>`
+        : `<input type="text" id="grp-desc-${escHtml(g.id)}" value="${escHtml(g.description || '')}" maxlength="500" style="width:100%; padding:4px 6px;">`}</td>
+      <td class="mono">${g.host_count}</td>
+      <td>${g.is_system
+        ? `<span style="color:var(--muted); font-size:12px;">Protected</span>`
+        : `<div style="display:flex; gap:6px;">
+            <button type="button" class="btn btn-sm" onclick="saveHostGroup('${escHtml(g.id)}')">Save</button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="deleteHostGroup('${escHtml(g.id)}')">Delete</button>
+          </div>`}</td>
+    </tr>`).join('');
+  }
+}
+
+function renderHostGroupsAndTable(hosts, groups) {
+  const tabsEl = document.getElementById('host-group-tabs');
+  if (tabsEl) {
+    let tabsHtml = `<button type="button" class="tab-btn" data-group-tab="all" onclick="switchHostGroupTab('all')">All <span class="tab-count">${hosts.length}</span></button>`;
+    tabsHtml += (groups || []).map(g =>
+      `<button type="button" class="tab-btn" data-group-tab="${escHtml(g.id)}" onclick="switchHostGroupTab('${escHtml(g.id)}')" title="${escHtml(g.description || '')}">${escHtml(g.name)} <span class="tab-count">${g.host_count}</span></button>`
+    ).join('');
+    tabsEl.innerHTML = tabsHtml;
+  }
+
+  const tbody = document.getElementById('hosts-tbody');
+  if (!tbody) return;
+  const colSpan = IS_ADMIN ? 10 : 9;
+
+  if (!hosts || hosts.length === 0) {
+    tbody.innerHTML = `<tr id="hosts-no-registered-row"><td colspan="${colSpan}" style="color:var(--muted);">No hosts registered.</td></tr>`;
+    return;
+  }
+
+  const rowsHtml = hosts.map(h => {
+    const cardStatus = h.card_status || 'pending';
+    const attns = h.attentions || [];
+    const attnKeys = attns.map(a => a.key);
+    const isOutdated = attnKeys.includes('outdated_agent');
+    const gids = (h.groups || []).map(g => g.id);
+    const checkedAttr = _selectedHostIds.has(h.id) ? ' checked' : '';
+
+    const groupPills = (h.groups && h.groups.length)
+      ? `<div class="group-pills">${h.groups.map(g => `<a href="#group=${encodeURIComponent(g.id)}" class="group-pill${g.is_system ? ' group-pill-system' : ''}" onclick="switchHostGroupTab('${escHtml(g.id)}'); return false;">${escHtml(g.name)}</a>`).join('')}</div>`
+      : '';
+
+    let endpointHtml = '';
+    if (h.connection_mode === 'reverse') {
+      const proxyBadge = h.proxy_configured
+        ? `<span class="badge badge-unknown" title="${escHtml(h.proxy_masked || 'proxy configured')}">Proxy</span>`
+        : '';
+      let revSub = '';
+      if (h.tunnel_connected) {
+        revSub = 'connected' + (h.last_connected_ip ? ` from ${escHtml(h.last_connected_ip)}` : '');
+      } else if (h.last_connected_ip) {
+        revSub = `last from ${escHtml(h.last_connected_ip)}`;
+      } else {
+        revSub = `waiting &rarr; ${escHtml(REVERSE_SERVER_URL)}`;
+      }
+      endpointHtml = `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;"><span class="badge badge-low">Reverse</span>${proxyBadge}</div>
+        <div class="mono" style="color:var(--muted); font-size:11px; margin-top:2px;">${revSub}</div>`;
+    } else {
+      endpointHtml = `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;"><span class="badge badge-skipped">Direct</span><span class="mono">${escHtml(h.endpoint_url)}</span></div>`;
+    }
+
+    const durHtml = (h.status === 'online' || h.status === 'offline') && h.status_changed_at
+      ? `<div class="mono status-duration status-duration-${escHtml(h.status)}" style="margin-top:3px;" data-status-since="${escHtml(h.status_changed_at)}" data-status-prefix="for " title="Since ${escHtml(fmtUtcDateTime(h.status_changed_at))}">for ${escHtml(formatDurationSince(h.status_changed_at))}</div>`
+      : '';
+    const errHtml = h.last_error
+      ? `<div style="font-size:11px; color:#fca5a5; max-width:260px;">${escHtml(h.last_error)}</div>`
+      : '';
+    const uptimeTxt = (h.status === 'online' && h.uptime_sec !== null && h.uptime_sec !== undefined)
+      ? formatUptime(h.uptime_sec)
+      : '-';
+
+    let agentBadge = '';
+    if (h.agent_update_status === 'latest') {
+      agentBadge = ` <span class="badge badge-online" title="Matches server ${escHtml(h.arch_norm)} binary">Latest</span>`;
+    } else if (h.agent_update_status === 'outdated') {
+      agentBadge = ` <span class="badge badge-pending" title="Server (${escHtml(h.arch_norm)}): ${escHtml((h.server_bin_sha256 || '').slice(0, 12))}">Outdated</span>`;
+    } else if (h.agent_update_status === 'no_bin') {
+      agentBadge = ` <span class="badge badge-unknown" title="No server binary built for ${escHtml(h.arch_norm)}">No ${escHtml(h.arch_norm)} bin</span>`;
+    } else if (h.agent_update_status === 'legacy') {
+      agentBadge = ` <span class="badge badge-unknown" title="Legacy agent without binary_sha256">Legacy</span>`;
+    }
+
+    const ou = h.os_updates || {};
+    let osUpdCell = '';
+    if (!ou.last_checked_at && !ou.active_run_id) {
+      osUpdCell = '<span style="color:var(--muted); font-size:12px;">Not checked</span>';
+    } else if (ou.active_run_id) {
+      osUpdCell = `<a href="/hosts/${encodeURIComponent(h.id)}#updates"><span class="badge badge-pending">Updating...</span></a>`;
+    } else if (!ou.supported) {
+      osUpdCell = '<span class="badge badge-unknown">Unsupported</span>';
+    } else if (ou.last_check_status === 'error') {
+      osUpdCell = `<a href="/hosts/${encodeURIComponent(h.id)}#updates"><span class="badge badge-offline">Check Err</span></a>`;
+    } else if (Number(ou.total_updates || 0) > 0) {
+      const secPart = Number(ou.security_updates || 0) > 0
+        ? `<span class="badge badge-degraded">Sec ${ou.security_updates}</span> `
+        : '';
+      osUpdCell = `<a href="/hosts/${encodeURIComponent(h.id)}#updates" style="text-decoration:none;">${secPart}<span class="badge badge-low">${ou.total_updates} pkg</span></a>`;
+    } else {
+      osUpdCell = `<a href="/hosts/${encodeURIComponent(h.id)}#updates" style="text-decoration:none;"><span class="badge badge-online">Up to date</span></a>`;
+    }
+    if (ou.reboot_required) {
+      osUpdCell += ` <span class="badge badge-pending">Reboot</span>`;
+    }
+    if (ou.auto_apply_mode && ou.auto_apply_mode !== 'check_only') {
+      const modeLbl = ou.auto_apply_mode === 'security' ? 'Auto:Sec' : 'Auto:All';
+      osUpdCell += `<div style="font-size:11px; color:var(--muted); margin-top:2px;">${modeLbl}${ou.auto_reboot ? ' +Reboot' : ''}</div>`;
+    }
+
+    let actionsHtml = `<a href="/hosts/${encodeURIComponent(h.id)}" class="btn btn-sm">Open</a>`;
+    if (CAN_OPERATE) {
+      actionsHtml += ` <button class="btn btn-sm" onclick="testHost('${escHtml(h.id)}', this)">Test</button>`;
+    }
+    if (IS_ADMIN) {
+      actionsHtml += ` <button class="btn btn-sm" onclick="openEditHostConnModalById('${escHtml(h.id)}')">Edit</button>`;
+      actionsHtml += ` <button class="btn btn-sm" onclick="openHostGroupsModalById('${escHtml(h.id)}')">Groups</button>`;
+      actionsHtml += ` <button class="btn btn-sm" onclick="reissueInstallTokenById('${escHtml(h.id)}')">Install Script</button>`;
+      actionsHtml += ` <button class="btn btn-sm btn-danger" onclick="deleteHostById('${escHtml(h.id)}')">Delete</button>`;
+    }
+
+    return `<tr class="host-row" data-host-id="${escHtml(h.id)}" data-status="${escHtml(cardStatus)}" data-group-ids="${escHtml(gids.join(','))}" data-attentions="${escHtml(attnKeys.join(','))}">
+      ${IS_ADMIN ? `<td><input type="checkbox" class="host-select-cb" value="${escHtml(h.id)}" data-outdated="${isOutdated ? 'true' : 'false'}" onchange="onHostCheckboxChange(this)"${checkedAttr}></td>` : ''}
+      <td>
+        <a href="/hosts/${encodeURIComponent(h.id)}"><strong>${escHtml(h.name)}</strong></a>
+        <div class="mono" style="color:var(--muted);">${escHtml(h.hostname)}</div>
+        ${groupPills}
+      </td>
+      <td>${endpointHtml}</td>
+      <td>
+        <span class="badge badge-${escHtml(h.status)}">${escHtml(h.status)}</span>
+        ${durHtml}
+        ${errHtml}
+      </td>
+      <td class="mono" style="color:var(--muted);">${escHtml(uptimeTxt)}</td>
+      <td>${escHtml(h.os_name)} ${escHtml(h.os_version)}<div class="mono" style="color:var(--muted);">${escHtml(h.kernel)}${h.arch ? ` (${escHtml(h.arch)})` : ''}</div></td>
+      <td>${osUpdCell}</td>
+      <td class="mono">
+        <div>${escHtml(h.agent_version || '-')}${agentBadge}</div>
+        ${h.agent_sha256 ? `<div style="color:var(--muted); font-size:11px;" title="${escHtml(h.agent_sha256)}">${escHtml(h.agent_sha256.slice(0, 12))}</div>` : ''}
+      </td>
+      <td>${h.console_enabled ? 'enabled' : 'off'}</td>
+      <td><div style="display:flex; gap:6px; flex-wrap:wrap;">${actionsHtml}</div></td>
+    </tr>`;
+  }).join('');
+
+  tbody.innerHTML = rowsHtml + `<tr id="hosts-empty-group-row" style="display:none;"><td id="hosts-empty-group-cell" colspan="${colSpan}" style="color:var(--muted);">No hosts in this group.</td></tr>`;
+}
+
+function applyHostsOverviewData(data) {
+  _hostsOverview = data;
+  _hostGroups = data.host_groups || [];
+  _hostsById = {};
+  (data.hosts || []).forEach(h => { _hostsById[h.id] = h; });
+
+  // Remove deleted hosts from selection set
+  for (const hid of Array.from(_selectedHostIds)) {
+    if (!_hostsById[hid]) _selectedHostIds.delete(hid);
+  }
+
+  renderHostSummary(data.host_summary, !!data.cve_loaded);
+  renderStatusFilterPills(data.host_summary, data.attention_counts);
+  renderHostStatusCards(data.hosts || []);
+  renderAgentBinaries(data);
+  renderGroupPickers(_hostGroups);
+  renderHostGroupsAndTable(data.hosts || [], _hostGroups);
+
+  // Re-apply active filters & group tab
+  if (_activeAttentionFilter) {
+    filterHostAttention(_activeAttentionFilter, false);
+  } else if (_activeChartFilter) {
+    filterHostsByChart(_activeChartFilter, false);
+  } else {
+    filterHostStatusCards(_activeStatusFilter || 'all', false);
+  }
+  refreshStatusDurations();
+
+  const refEl = document.getElementById('hosts-last-refresh');
+  if (refEl) {
+    const suffix = data.cve_loaded ? '' : ' (loading CVEs...)';
+    refEl.textContent = 'Updated ' + new Date().toLocaleTimeString() + suffix;
+  }
+}
+
+async function loadHostsOverview({progressive = false, manual = false} = {}) {
+  const gen = ++_hostsLoadGen;
+  const btn = document.getElementById('btn-hosts-refresh');
+  if (manual && btn) btn.disabled = true;
+
+  try {
+    if (progressive) {
+      let fullApplied = false;
+      const fastPromise = fetch('/api/v1/hosts/overview?include_cve=false')
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && gen === _hostsLoadGen && !fullApplied) {
+            applyHostsOverviewData(data);
+          }
+        })
+        .catch(() => {});
+
+      const fullPromise = fetch('/api/v1/hosts/overview?include_cve=true')
+        .then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        })
+        .then(data => {
+          if (gen === _hostsLoadGen) {
+            fullApplied = true;
+            applyHostsOverviewData(data);
+          }
+        });
+
+      await Promise.all([fastPromise, fullPromise]);
+    } else {
+      const res = await fetch('/api/v1/hosts/overview?include_cve=true');
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (gen === _hostsLoadGen) {
+        applyHostsOverviewData(data);
+      }
+    }
+  } catch (err) {
+    if (gen === _hostsLoadGen) {
+      const refEl = document.getElementById('hosts-last-refresh');
+      if (refEl) refEl.textContent = 'Update failed';
+      if (!_hostsOverview) {
+        const banner = document.getElementById('hosts-banner-msg');
+        if (banner) banner.innerHTML = `<div class="alert alert-error">Failed to load hosts overview (${escHtml(err.message || 'error')}).</div>`;
+      }
+    }
+  } finally {
+    if (manual && btn) btn.disabled = false;
+  }
+}
+
+function startHostsAutoRefresh() {
+  stopHostsAutoRefresh();
+  _hostsAutoTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      loadHostsOverview({progressive: false});
+    }
+  }, AUTO_REFRESH_MS);
+}
+
+function stopHostsAutoRefresh() {
+  if (_hostsAutoTimer) {
+    clearInterval(_hostsAutoTimer);
+    _hostsAutoTimer = null;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    loadHostsOverview({progressive: false});
+    startHostsAutoRefresh();
+  } else {
+    stopHostsAutoRefresh();
+  }
+});
+
+function onHostCheckboxChange(cb) {
+  if (!cb) return;
+  if (cb.checked) _selectedHostIds.add(cb.value);
+  else _selectedHostIds.delete(cb.value);
+  const selectAll = document.getElementById('select-all-hosts');
+  if (selectAll) {
+    const visibleCbs = getVisibleHostCheckboxes();
+    selectAll.checked = visibleCbs.length > 0 && visibleCbs.every(c => c.checked);
+  }
+}
+
+function filterHostStatusCards(status, updateUrl = true) {
+  _activeStatusFilter = status || 'all';
+  _activeAttentionFilter = '';
+  _activeChartFilter = null;
+  document.querySelectorAll('#host-status-filter-pills [data-attention-filter]').forEach(btn => {
+    btn.classList.remove('active');
+  });
+  document.querySelectorAll('#host-status-filter-pills [data-status-filter]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.statusFilter === _activeStatusFilter);
+  });
+  const activeBar = document.getElementById('host-attn-active-bar');
+  if (activeBar) activeBar.style.display = 'none';
+
+  const cards = document.querySelectorAll('#host-status-grid .host-status-card');
+  let visible = 0;
+  cards.forEach(card => {
+    const show = _activeStatusFilter === 'all' || card.dataset.status === _activeStatusFilter;
+    card.style.display = show ? '' : 'none';
+    if (show) visible++;
+  });
+  const emptyEl = document.getElementById('host-status-cards-empty');
+  if (emptyEl) emptyEl.style.display = (cards.length > 0 && visible === 0) ? 'block' : 'none';
+
+  if (updateUrl) _syncFilterUrl({status: _activeStatusFilter});
+  switchHostGroupTab(_activeHostGroupTab, false);
+}
+
+function filterHostAttention(key, updateUrl = true) {
+  if (!key) {
+    filterHostStatusCards('all', updateUrl);
+    return;
+  }
+  _activeAttentionFilter = key;
+  _activeStatusFilter = 'all';
+  _activeChartFilter = null;
+  document.querySelectorAll('#host-status-filter-pills [data-status-filter]').forEach(btn => {
+    btn.classList.toggle('active', key === 'offline' && btn.dataset.statusFilter === 'offline');
+  });
+  document.querySelectorAll('#host-status-filter-pills [data-attention-filter]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.attentionFilter === key);
+  });
+
+  const cards = document.querySelectorAll('#host-status-grid .host-status-card');
+  let visible = 0;
+  cards.forEach(card => {
+    const show = _matchesAttention(card.dataset.attentions, key);
+    card.style.display = show ? '' : 'none';
+    if (show) visible++;
+  });
+  const emptyEl = document.getElementById('host-status-cards-empty');
+  if (emptyEl) emptyEl.style.display = (cards.length > 0 && visible === 0) ? 'block' : 'none';
+
+  const activeBar = document.getElementById('host-attn-active-bar');
+  const activeText = document.getElementById('host-attn-active-text');
+  if (activeBar && activeText) {
+    const lbl = ATTENTION_LABELS[key] || key;
+    activeText.innerHTML = `<strong>Attention Filter:</strong> ${escHtml(lbl)} (${visible} host${visible === 1 ? '' : 's'})`;
+    activeBar.style.display = 'flex';
+  }
+
+  if (updateUrl) _syncFilterUrl({attention: key});
+  switchHostGroupTab(_activeHostGroupTab, false);
+}
+
+function filterHostsByChart(filter, updateUrl = true) {
+  if (!filter || !filter.type) {
+    filterHostStatusCards('all', updateUrl);
+    return;
+  }
+  _activeAttentionFilter = '';
+  _activeStatusFilter = 'all';
+  _activeChartFilter = filter;
+
+  document.querySelectorAll('#host-status-filter-pills [data-status-filter], #host-status-filter-pills [data-attention-filter]').forEach(btn => {
+    btn.classList.remove('active');
+  });
+
+  const waitingSbomCve = _requiresSbomCveData(filter) && _hostsOverview && !_hostsOverview.cve_loaded;
+  const cards = document.querySelectorAll('#host-status-grid .host-status-card');
+  let visible = 0;
+  cards.forEach(card => {
+    const host = _hostsById[card.dataset.hostId];
+    const show = waitingSbomCve ? false : _matchesChartFilter(host, filter);
+    card.style.display = show ? '' : 'none';
+    if (show) visible++;
+  });
+
+  const emptyEl = document.getElementById('host-status-cards-empty');
+  if (emptyEl) {
+    emptyEl.style.display = (!waitingSbomCve && cards.length > 0 && visible === 0) ? 'block' : 'none';
+  }
+
+  const activeBar = document.getElementById('host-attn-active-bar');
+  const activeText = document.getElementById('host-attn-active-text');
+  if (activeBar && activeText) {
+    const lbl = _formatChartFilterLabel(filter);
+    const countTxt = waitingSbomCve
+      ? '(loading SBOM/CVE data...)'
+      : `(${visible} host${visible === 1 ? '' : 's'})`;
+    activeText.innerHTML = `<strong>Filter:</strong> ${escHtml(lbl)} ${escHtml(countTxt)}`;
+    activeBar.style.display = 'flex';
+  }
+
+  if (updateUrl) _syncFilterUrl({chartFilter: filter});
+  switchHostGroupTab(_activeHostGroupTab, false);
+}
+
+function clearHostAttentionFilter() {
+  filterHostStatusCards('all', true);
+}
+
+function toggleAddHostMode(mode) {
+  const isRev = mode === 'reverse';
+  const epField = document.getElementById('add-host-endpoint-field');
+  const epInput = document.getElementById('add-host-endpoint-input');
+  const revBox = document.getElementById('add-host-reverse-box');
+  const revHint = document.getElementById('add-host-reverse-hint');
+  const ipsField = document.getElementById('add-host-direct-ips');
+  const advListen = document.getElementById('add-host-adv-listen');
+  const advTls = document.getElementById('add-host-adv-tls');
+  const caNote = document.getElementById('add-host-ca-note');
+
+  if (epField) epField.style.display = isRev ? 'none' : '';
+  if (epInput) {
+    epInput.required = !isRev;
+    if (isRev) epInput.value = '';
+  }
+  if (revBox) revBox.style.display = isRev ? 'block' : 'none';
+  if (revHint && isRev) revHint.style.display = 'none';
+  if (ipsField) ipsField.style.display = isRev ? 'none' : '';
+  if (advListen) advListen.style.display = isRev ? 'none' : '';
+  if (advTls) advTls.style.display = isRev ? 'none' : '';
+  if (caNote) caNote.style.display = isRev ? 'none' : '';
+}
+
+function isLikelyPublicOrUnreachableEndpoint(raw) {
+  const val = (raw || '').trim();
+  if (!val) return false;
+  let host = '';
+  try {
+    const parsed = new URL(val.includes('://') ? val : 'https://' + val);
+    host = (parsed.hostname || '').toLowerCase();
+  } catch (_) {
+    return false;
+  }
+  if (!host || host === 'localhost') return false;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = parseInt(ipv4[1], 10);
+    const b = parseInt(ipv4[2], 10);
+    if (a === 127 || a === 10) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    return true;
+  }
+  if (host.includes(':')) {
+    return host !== '::1' && !host.startsWith('fe80:') && !host.startsWith('fc') && !host.startsWith('fd');
+  }
+  return true;
+}
+
+function checkEndpointReverseHint() {
+  const modeSel = document.getElementById('add-host-mode');
+  const epInput = document.getElementById('add-host-endpoint-input');
+  const hint = document.getElementById('add-host-reverse-hint');
+  if (!modeSel || !epInput || !hint) return;
+  if (modeSel.value === 'reverse') {
+    hint.style.display = 'none';
+    return;
+  }
+  const suggest = isLikelyPublicOrUnreachableEndpoint(epInput.value);
+  hint.style.display = suggest ? 'flex' : 'none';
+}
+
+function switchAddHostToReverse() {
+  const modeSel = document.getElementById('add-host-mode');
+  if (modeSel) {
+    modeSel.value = 'reverse';
+    toggleAddHostMode('reverse');
+  }
+}
+
+function openAddHostForm() {
+  const panel = document.getElementById('host-form-panel');
+  const form = document.getElementById('add-host-form');
+  if (!panel || !form) return;
+  const msg = document.getElementById('host-msg');
+  if (msg) msg.innerHTML = '';
+  renderGroupPickers(_hostGroups);
+  form.reset();
+  toggleAddHostMode('direct');
+  checkEndpointReverseHint();
+  const adv = document.getElementById('host-adv-details');
+  if (adv) adv.open = false;
+  panel.style.display = 'block';
+  panel.scrollIntoView({behavior: 'smooth', block: 'start'});
+  const nameInput = form.querySelector('input[name="name"]');
+  if (nameInput) nameInput.focus();
+}
+
+function closeAddHostForm() {
+  const panel = document.getElementById('host-form-panel');
+  if (panel) panel.style.display = 'none';
+}
+
+function openDeploymentHelpModal() {
+  const modal = document.getElementById('deployment-help-modal');
+  if (modal) modal.classList.add('open');
+}
+
+function closeDeploymentHelpModal() {
+  const modal = document.getElementById('deployment-help-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+function updateEnrollModalCommand() {
+  if (!_enrollModalState) return;
+  const selectEl = document.getElementById('enroll-host-select');
+  const selectedUrl = (selectEl && selectEl.value) ? selectEl.value.replace(/\/+$/, '') : '';
+  const cmdEl = document.getElementById('enroll-cmd');
+  if (cmdEl) {
+    cmdEl.textContent = (selectedUrl && _enrollModalState.token)
+      ? `curl -fsSL ${selectedUrl}/install-agent.sh | sudo bash -s -- --token ${_enrollModalState.token}`
+      : _enrollModalState.fallbackCommand;
+  }
+  const noteEl = document.getElementById('enroll-ca-note');
+  const proxyHintEl = document.getElementById('enroll-proxy-hint');
+  if (_enrollModalState.connectionMode === 'reverse') {
+    const targetUrl = selectedUrl || REVERSE_SERVER_URL;
+    if (noteEl) {
+      noteEl.textContent = `Reverse モード: エージェントは待受ポートを開かず、${targetUrl} へアウトバウンド接続します（証明書発行不要）。`
+        + (_enrollModalState.proxyConfigured ? ' 設定済みの Proxy URL も自動配布されます。' : '');
+    }
+    if (proxyHintEl) {
+      proxyHintEl.innerHTML = 'プロキシ経由で導入・接続する場合は <code>curl -x http://proxy:8080 ... | sudo bash -s -- --proxy http://proxy:8080 --token ...</code> も利用できます。';
+    }
+  } else {
+    if (noteEl) {
+      noteEl.textContent = _enrollModalState.caEnabled
+        ? 'Root CA が有効です。スクリプト実行時にホスト用証明書と ca.crt が自動発行・配置され mTLS が有効になります。'
+        : 'Root CA 未初期化のため、証明書自動発行なしで導入します。';
+    }
+    if (proxyHintEl) proxyHintEl.textContent = '';
+  }
+  const copyBtn = document.getElementById('enroll-copy-btn');
+  if (copyBtn) copyBtn.textContent = 'Copy';
+}
+
+function openEnrollModal(hostName, data) {
+  document.getElementById('enroll-host-name').textContent = hostName;
+  document.getElementById('enroll-token').textContent = data.enrollment_token;
+  const exp = data.enrollment_expires_at || data.expires_at || '';
+  document.getElementById('enroll-expires').textContent = exp ? exp.replace('T', ' ').slice(0, 19) + ' UTC' : '24h';
+
+  _enrollModalState = {
+    token: data.enrollment_token || '',
+    connectionMode: data.connection_mode || 'direct',
+    caEnabled: !!data.ca_enabled,
+    proxyConfigured: !!data.proxy_configured,
+    fallbackCommand: data.install_command || '',
+  };
+
+  const selectEl = document.getElementById('enroll-host-select');
+  if (selectEl && selectEl.options.length > 0) {
+    const m = (data.install_command || '').match(/^curl\s+-fsSL\s+(https?:\/\/[^\s/]+)\/install-agent\.sh\b/);
+    const matchedBase = m ? m[1].replace(/\/+$/, '').toLowerCase() : '';
+    let selectedIndex = 0;
+    if (matchedBase) {
+      for (let i = 0; i < selectEl.options.length; i++) {
+        if (selectEl.options[i].value.replace(/\/+$/, '').toLowerCase() === matchedBase) {
+          selectedIndex = i;
+          break;
+        }
+      }
+    }
+    selectEl.selectedIndex = selectedIndex;
+  }
+
+  updateEnrollModalCommand();
+  const modal = document.getElementById('enroll-modal');
+  if (modal) modal.classList.add('open');
+}
+
+function closeEnrollModal() {
+  const modal = document.getElementById('enroll-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+function toggleEditHostConnMode() {
+  const mode = document.getElementById('edit-hc-mode').value;
+  const isRev = mode === 'reverse';
+  document.getElementById('edit-hc-endpoint-row').style.display = isRev ? 'none' : '';
+  document.getElementById('edit-hc-reverse-note').style.display = isRev ? 'block' : 'none';
+  document.getElementById('edit-hc-proxy-section').style.display = isRev ? 'block' : 'none';
+}
+
+function openEditHostConnModalById(hostId) {
+  const h = _hostsById[hostId];
+  if (!h) return;
+  openEditHostConnModal(h.id, h.name, h.connection_mode, h.endpoint_url, h.proxy_masked, h.proxy_configured, h.console_user);
+}
+
+function openEditHostConnModal(hostId, hostName, mode, endpointUrl, maskedProxy, proxyConfigured, consoleUser) {
+  document.getElementById('edit-hc-host-id').value = hostId;
+  document.getElementById('edit-hc-host-name').textContent = hostName;
+  document.getElementById('edit-hc-mode').value = mode || 'direct';
+  document.getElementById('edit-hc-endpoint').value = endpointUrl || '';
+  document.getElementById('edit-hc-proxy').value = '';
+  document.getElementById('edit-hc-clear-proxy').checked = false;
+  document.getElementById('edit-hc-console-user').value = consoleUser || '';
+  document.getElementById('edit-hc-proxy-current').textContent = proxyConfigured
+    ? `Current: ${maskedProxy || '(configured)'}`
+    : 'Current: none (uses HTTPS_PROXY env or direct)';
+  document.getElementById('edit-hc-msg').innerHTML = '';
+  toggleEditHostConnMode();
+  document.getElementById('edit-host-conn-modal').classList.add('open');
+}
+
+function closeEditHostConnModal() {
+  const m = document.getElementById('edit-host-conn-modal');
+  if (m) m.classList.remove('open');
+}
+
+async function submitEditHostConn(ev, openInstallAfter) {
+  if (ev) ev.preventDefault();
+  const hostId = document.getElementById('edit-hc-host-id').value;
+  const hostName = document.getElementById('edit-hc-host-name').textContent;
+  const mode = document.getElementById('edit-hc-mode').value;
+  const endpointUrl = document.getElementById('edit-hc-endpoint').value.trim();
+  const proxyVal = document.getElementById('edit-hc-proxy').value.trim();
+  const clearProxy = document.getElementById('edit-hc-clear-proxy').checked;
+  const consoleUser = document.getElementById('edit-hc-console-user').value.trim();
+  const msg = document.getElementById('edit-hc-msg');
+  msg.innerHTML = '';
+
+  const payload = { connection_mode: mode, console_user: consoleUser };
+  if (mode === 'direct') {
+    if (!endpointUrl) {
+      msg.innerHTML = '<div class="alert alert-error">Direct モードでは Endpoint URL が必須です。</div>';
+      return false;
+    }
+    payload.endpoint_url = endpointUrl;
+  } else {
+    payload.endpoint_url = '';
+    if (clearProxy) {
+      payload.clear_proxy_url = true;
+    } else if (proxyVal) {
+      payload.proxy_url = proxyVal;
+    }
+  }
+
+  const res = await fetch(`/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({detail: 'Failed to update connection'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+    return false;
+  }
+  closeEditHostConnModal();
+  await loadHostsOverview({progressive: false});
+  if (openInstallAfter) {
+    await reissueInstallToken(hostId, hostName);
+  }
+  return false;
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    closeEnrollModal();
+    closeDeploymentHelpModal();
+    closeManageGroupsModal();
+    closeHostGroupsModal();
+    closeEditHostConnModal();
+  }
+});
+
+function copyEnrollCmd(btn) {
+  const txt = document.getElementById('enroll-cmd').textContent;
+  navigator.clipboard.writeText(txt).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = orig; }, 1500);
+  });
+}
+
+async function submitHost(ev) {
+  ev.preventDefault();
+  const f = ev.target;
+  const mode = f.connection_mode ? f.connection_mode.value : 'direct';
+  const tags = f.tags.value.split(',').map(s => s.trim()).filter(Boolean);
+  const allowed_ips = mode === 'reverse' ? [] : f.allowed_ips.value.split(',').map(s => s.trim()).filter(Boolean);
+  const group_ids = Array.from(f.querySelectorAll('.add-host-group-cb:checked')).map(cb => cb.value);
+  const body = {
+    name: f.name.value,
+    connection_mode: mode,
+    endpoint_url: mode === 'reverse' ? '' : f.endpoint_url.value,
+    proxy_url: mode === 'reverse' && f.proxy_url ? f.proxy_url.value : '',
+    api_token: f.api_token.value,
+    listen_addr: mode === 'reverse' ? '' : f.listen_addr.value,
+    allowed_ips,
+    console_user: f.console_user.value,
+    poll_interval_sec: parseInt(f.poll_interval_sec.value || '15', 10),
+    tls_fingerprint: mode === 'reverse' ? '' : f.tls_fingerprint.value,
+    tls_verify: f.tls_verify.checked,
+    tags,
+    group_ids
+  };
+  const res = await fetch('/api/v1/hosts', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  const msg = document.getElementById('host-msg');
+  if (res.ok) {
+    const data = await res.json();
+    f.reset();
+    closeAddHostForm();
+    await loadHostsOverview({progressive: false});
+    if (data.enrollment_token && data.install_command) {
+      const banner = document.getElementById('hosts-banner-msg') || msg;
+      banner.innerHTML = `<div class="alert alert-ok">Host <strong>${escHtml(data.name)}</strong> registered. 導入コマンドをモーダルに表示しました。対象ホストで実行してください。</div>`;
+      openEnrollModal(data.name, data);
+    }
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Error'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Failed')}</div>`;
+  }
+  return false;
+}
+
+function reissueInstallTokenById(id) {
+  const h = _hostsById[id];
+  reissueInstallToken(id, h ? h.name : id);
+}
+
+async function reissueInstallToken(id, name) {
+  const res = await fetch(`/api/v1/hosts/${encodeURIComponent(id)}/enrollment-token`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({})
+  });
+  if (res.ok) {
+    const data = await res.json();
+    openEnrollModal(name, data);
+  } else {
+    alert('Failed to issue enrollment token');
+  }
+}
+
+async function testHost(id, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+  try {
+    await fetch(`/api/v1/hosts/${encodeURIComponent(id)}/test`, {method: 'POST'});
+    await loadHostsOverview({progressive: false});
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Test'; }
+  }
+}
+
+function deleteHostById(id) {
+  const h = _hostsById[id];
+  deleteHost(id, h ? h.name : id);
+}
+
+async function deleteHost(id, name) {
+  if (!confirm(`Delete host "${name}" and all its metrics/SBOM history?`)) return;
+  const res = await fetch(`/api/v1/hosts/${encodeURIComponent(id)}`, {method: 'DELETE'});
+  if (res.ok) {
+    _selectedHostIds.delete(id);
+    await loadHostsOverview({progressive: false});
+  }
+}
+
+async function buildAgentBinaries(ev) {
+  ev.preventDefault();
+  const arches = Array.from(document.querySelectorAll('.build-arch-cb:checked')).map(cb => cb.value);
+  const statusEl = document.getElementById('build-agent-status');
+  const btn = document.getElementById('btn-build-agent');
+  if (arches.length === 0) {
+    statusEl.textContent = 'Select at least one architecture.';
+    return false;
+  }
+  const version = document.getElementById('build-version').value.trim();
+  btn.disabled = true;
+  statusEl.textContent = `Building ${arches.join(', ')} (v${version})...`;
+  try {
+    const res = await fetch('/api/v1/agent-updates/build', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({arches, version})
+    });
+    if (res.ok) {
+      const data = await res.json();
+      statusEl.textContent = `Built ${data.built.map(b => b.arch).join(', ')} (v${data.version}).`;
+      await loadHostsOverview({progressive: false});
+    } else {
+      const err = await res.json().catch(() => ({detail: 'Build failed'}));
+      statusEl.textContent = 'Error: ' + (err.detail || res.status);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
+}
+
+function getVisibleHostCheckboxes() {
+  return Array.from(document.querySelectorAll('.host-row'))
+    .filter(row => row.style.display !== 'none')
+    .map(row => row.querySelector('.host-select-cb'))
+    .filter(Boolean);
+}
+
+function toggleSelectAllHosts(checked) {
+  getVisibleHostCheckboxes().forEach(cb => {
+    cb.checked = checked;
+    if (checked) _selectedHostIds.add(cb.value);
+    else _selectedHostIds.delete(cb.value);
+  });
+}
+
+function selectOutdatedHosts() {
+  let count = 0;
+  _selectedHostIds.clear();
+  document.querySelectorAll('.host-select-cb').forEach(cb => { cb.checked = false; });
+  getVisibleHostCheckboxes().forEach(cb => {
+    const outdated = cb.dataset.outdated === 'true';
+    cb.checked = outdated;
+    if (outdated) {
+      _selectedHostIds.add(cb.value);
+      count++;
+    }
+  });
+  if (count === 0) {
+    document.getElementById('update-job-msg').innerHTML = '<div class="alert">表示中のグループに要更新のオンラインホストはありません。</div>';
+  }
+}
+
+function switchHostGroupTab(groupId, persist = true) {
+  _activeHostGroupTab = groupId || 'all';
+  const tabs = document.querySelectorAll('#host-group-tabs .tab-btn');
+  let matched = false;
+  tabs.forEach(btn => {
+    const active = btn.dataset.groupTab === groupId;
+    if (active) matched = true;
+    btn.classList.toggle('active', active);
+  });
+  if (!matched) {
+    groupId = 'all';
+    _activeHostGroupTab = 'all';
+    tabs.forEach(btn => btn.classList.toggle('active', btn.dataset.groupTab === 'all'));
+  }
+
+  const waitingSbomCve = _requiresSbomCveData(_activeChartFilter) && _hostsOverview && !_hostsOverview.cve_loaded;
+  const rows = document.querySelectorAll('.host-row');
+  let visibleCount = 0;
+  rows.forEach(row => {
+    const gids = (row.dataset.groupIds || '').split(',').filter(Boolean);
+    const groupMatch = groupId === 'all' || gids.includes(groupId);
+    const statusMatch = _activeStatusFilter === 'all' || row.dataset.status === _activeStatusFilter;
+    const attnMatch = _matchesAttention(row.dataset.attentions, _activeAttentionFilter);
+    const chartMatch = !_activeChartFilter
+      ? true
+      : (waitingSbomCve ? false : _matchesChartFilter(_hostsById[row.dataset.hostId], _activeChartFilter));
+    const show = groupMatch && statusMatch && attnMatch && chartMatch;
+    row.style.display = show ? '' : 'none';
+    if (!show) {
+      const cb = row.querySelector('.host-select-cb');
+      if (cb) {
+        cb.checked = false;
+        _selectedHostIds.delete(cb.value);
+      }
+    } else {
+      visibleCount++;
+    }
+  });
+
+  const emptyRow = document.getElementById('hosts-empty-group-row');
+  const emptyCell = document.getElementById('hosts-empty-group-cell');
+  const noRegRow = document.getElementById('hosts-no-registered-row');
+  if (emptyRow && !noRegRow) {
+    const hasFilter = !!(_activeAttentionFilter || _activeChartFilter || (_activeStatusFilter && _activeStatusFilter !== 'all'));
+    if (emptyCell) {
+      emptyCell.textContent = hasFilter ? 'No hosts match the active filter.' : 'No hosts in this group.';
+    }
+    emptyRow.style.display = (!waitingSbomCve && visibleCount === 0) ? '' : 'none';
+  }
+
+  const selectAll = document.getElementById('select-all-hosts');
+  if (selectAll) {
+    const visibleCbs = getVisibleHostCheckboxes();
+    selectAll.checked = visibleCbs.length > 0 && visibleCbs.every(cb => cb.checked);
+  }
+
+  if (persist) {
+    try { sessionStorage.setItem('hostops_hosts_group_tab', groupId); } catch (_) {}
+    if (groupId === 'all') {
+      if (location.hash.startsWith('#group=')) {
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+    } else {
+      history.replaceState(null, '', location.pathname + location.search + '#group=' + encodeURIComponent(groupId));
+    }
+  }
+}
+
+function openManageGroupsModal() {
+  const m = document.getElementById('manage-groups-modal');
+  const msg = document.getElementById('group-mgmt-msg');
+  if (msg) msg.innerHTML = '';
+  if (m) {
+    m.classList.remove('open');
+    renderGroupPickers(_hostGroups);
+    m.classList.add('open');
+  }
+}
+function closeManageGroupsModal() {
+  const m = document.getElementById('manage-groups-modal');
+  if (m) m.classList.remove('open');
+}
+
+async function createHostGroup(ev) {
+  ev.preventDefault();
+  const f = ev.target;
+  const msg = document.getElementById('group-mgmt-msg');
+  msg.innerHTML = '';
+  const res = await fetch('/api/v1/host-groups', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: f.name.value, description: f.description.value})
+  });
+  if (res.ok) {
+    f.reset();
+    closeManageGroupsModal();
+    await loadHostsOverview({progressive: false});
+    openManageGroupsModal();
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Failed to create group'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+  }
+  return false;
+}
+
+async function saveHostGroup(groupId) {
+  const msg = document.getElementById('group-mgmt-msg');
+  msg.innerHTML = '';
+  const name = (document.getElementById('grp-name-' + groupId)?.value || '').trim();
+  const description = (document.getElementById('grp-desc-' + groupId)?.value || '').trim();
+  const res = await fetch(`/api/v1/host-groups/${encodeURIComponent(groupId)}`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name, description})
+  });
+  if (res.ok) {
+    closeManageGroupsModal();
+    await loadHostsOverview({progressive: false});
+    openManageGroupsModal();
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Failed to update group'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+  }
+}
+
+async function deleteHostGroup(groupId) {
+  const grp = _hostGroups.find(g => g.id === groupId);
+  const groupName = grp ? grp.name : groupId;
+  if (!confirm(`Delete group "${groupName}"? Hosts that belong to no other group will be moved to Unassigned Group.`)) return;
+  const msg = document.getElementById('group-mgmt-msg');
+  msg.innerHTML = '';
+  const res = await fetch(`/api/v1/host-groups/${encodeURIComponent(groupId)}`, {method: 'DELETE'});
+  if (res.ok) {
+    closeManageGroupsModal();
+    await loadHostsOverview({progressive: false});
+    openManageGroupsModal();
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Failed to delete group'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+  }
+}
+
+function openHostGroupsModalById(hostId) {
+  const h = _hostsById[hostId];
+  if (!h) return;
+  const currentIds = (h.groups || []).map(g => g.id);
+  openHostGroupsModal(h.id, h.name, currentIds);
+}
+
+function openHostGroupsModal(hostId, hostName, currentGroupIds) {
+  const modal = document.getElementById('edit-host-groups-modal');
+  if (modal) modal.classList.remove('open');
+  renderGroupPickers(_hostGroups);
+  document.getElementById('edit-hg-host-id').value = hostId;
+  document.getElementById('edit-hg-host-name').textContent = hostName;
+  document.getElementById('edit-hg-msg').innerHTML = '';
+  const set = new Set(currentGroupIds || []);
+  document.querySelectorAll('.edit-hg-cb').forEach(cb => {
+    cb.checked = set.has(cb.value);
+  });
+  if (modal) modal.classList.add('open');
+}
+
+function closeHostGroupsModal() {
+  const m = document.getElementById('edit-host-groups-modal');
+  if (m) m.classList.remove('open');
+}
+
+async function submitHostGroupsEdit(ev) {
+  ev.preventDefault();
+  const hostId = document.getElementById('edit-hg-host-id').value;
+  const group_ids = Array.from(document.querySelectorAll('.edit-hg-cb:checked')).map(cb => cb.value);
+  const msg = document.getElementById('edit-hg-msg');
+  msg.innerHTML = '';
+  const res = await fetch(`/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({group_ids})
+  });
+  if (res.ok) {
+    closeHostGroupsModal();
+    await loadHostsOverview({progressive: false});
+  } else {
+    const err = await res.json().catch(() => ({detail: 'Failed to update host groups'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+  }
+  return false;
+}
+
+function splitFleetList(raw) {
+  return (raw || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
+function buildFleetConfigOverride() {
+  const ov = {};
+  const ce = document.getElementById('upd-cfg-console-enabled')?.value || '';
+  if (ce === 'true') ov.console_enabled = true;
+  else if (ce === 'false') ov.console_enabled = false;
+
+  const cu = (document.getElementById('upd-cfg-console-user')?.value || '').trim();
+  if (cu) ov.console_user = cu;
+
+  const cauRaw = (document.getElementById('upd-cfg-console-allowed-users')?.value || '').trim();
+  if (cauRaw) ov.console_allowed_users = splitFleetList(cauRaw);
+
+  const cs = (document.getElementById('upd-cfg-console-shell')?.value || '').trim();
+  if (cs) ov.console_shell = cs;
+
+  const sbomRaw = (document.getElementById('upd-cfg-sbom-paths')?.value || '').trim();
+  if (sbomRaw) ov.sbom_scan_paths = splitFleetList(sbomRaw);
+
+  const logsRaw = (document.getElementById('upd-cfg-logs-paths')?.value || '').trim();
+  if (logsRaw) ov.logs_allowed_paths = splitFleetList(logsRaw);
+
+  return ov;
+}
+
+function onFleetSkipBinaryToggle() {
+  const skipCb = document.getElementById('upd-skip-binary');
+  const outBtn = document.getElementById('btn-upd-outdated');
+  const allBtn = document.getElementById('btn-upd-config-all');
+  const forceCb = document.getElementById('upd-force');
+  const binExists = outBtn ? outBtn.dataset.binExists === 'true' : false;
+  const skip = !!skipCb?.checked;
+
+  if (outBtn) {
+    outBtn.disabled = skip || !binExists;
+    outBtn.style.display = skip ? 'none' : '';
+  }
+  if (allBtn) {
+    allBtn.style.display = skip ? '' : 'none';
+  }
+  if (forceCb) {
+    forceCb.disabled = skip;
+  }
+}
+
+async function startBulkUpdate(scope) {
+  const msg = document.getElementById('update-job-msg');
+  msg.innerHTML = '';
+  const hostIds = Array.from(document.querySelectorAll('.host-select-cb:checked')).map(cb => cb.value);
+  if (scope === 'selected' && hostIds.length === 0) {
+    msg.innerHTML = '<div class="alert alert-error">更新対象のホストをチェックボックスで選択してください。</div>';
+    return;
+  }
+  const force = document.getElementById('upd-force').checked;
+  const concurrency = parseInt(document.getElementById('upd-concurrency').value || '3', 10);
+  const skipBinary = !!document.getElementById('upd-skip-binary')?.checked;
+  const syncHostConfig = !!document.getElementById('upd-sync-host-config')?.checked;
+  const ov = buildFleetConfigOverride();
+  const hasOverride = Object.keys(ov).length > 0;
+  const applyConfig = syncHostConfig || hasOverride;
+
+  if (skipBinary && !applyConfig) {
+    msg.innerHTML = '<div class="alert alert-error">Config Only を実行する場合は「Sync each host\'s DB settings」または上書き設定のいずれかを指定してください。</div>';
+    return;
+  }
+
+  const label = scope === 'selected'
+    ? `${hostIds.length} 台の選択ホスト`
+    : (scope === 'all' ? 'オンラインホストすべて' : '要更新のオンラインホストすべて');
+  const actionLabel = skipBinary
+    ? '設定上書き・再起動'
+    : (applyConfig ? 'エージェント更新＋設定上書き' : 'エージェント更新');
+  if (!confirm(`${label}に対して${actionLabel}を実行しますか？（エージェントは一時再起動します）`)) return;
+
+  const res = await fetch('/api/v1/agent-updates/jobs', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      scope,
+      host_ids: hostIds,
+      force,
+      concurrency,
+      skip_binary: skipBinary,
+      sync_host_config: syncHostConfig,
+      config_override: hasOverride ? ov : null,
+    })
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({detail: 'Failed to start update job'}));
+    msg.innerHTML = `<div class="alert alert-error">${escHtml(err.detail || 'Error')}</div>`;
+    return;
+  }
+  const job = await res.json();
+  renderUpdateJob(job);
+  if (job.status === 'running') {
+    scheduleUpdatePoll(job.id);
+  }
+}
+
+function renderUpdateJob(job) {
+  const acc = document.getElementById('agent-fleet-accordion');
+  if (acc) acc.open = true;
+  document.getElementById('update-job-panel').style.display = 'block';
+  document.getElementById('upd-job-id').textContent = '#' + job.id;
+  const st = document.getElementById('upd-job-status');
+  st.textContent = job.status;
+  st.className = 'badge badge-' + job.status;
+  const modeTag = job.skip_binary ? ' | Mode: Config Only' : (job.apply_config ? ' | Mode: Binary + Config' : '');
+  const targetDesc = job.skip_binary
+    ? 'config-only'
+    : `${job.target_version || '-'} (${(job.target_sha256 || '').slice(0, 12)})`;
+  document.getElementById('upd-job-summary').textContent =
+    `Total: ${job.total_count} | Succeeded: ${job.success_count} | Failed: ${job.failed_count} | Skipped: ${job.skipped_count} | Target: ${targetDesc}${modeTag}`;
+  document.getElementById('upd-job-tbody').innerHTML = (job.results || []).map(r => `<tr>
+    <td><a href="/hosts/${escHtml(r.host_id)}"><strong>${escHtml(r.host_name)}</strong></a></td>
+    <td><span class="badge badge-${escHtml(r.status)}">${escHtml(r.status)}</span></td>
+    <td class="mono">${escHtml(r.previous_version || '-')} &rarr; ${escHtml(r.new_version || '-')}</td>
+    <td class="mono" style="color:var(--muted);">${escHtml((r.new_sha256 || r.previous_sha256 || '').slice(0, 12) || '-')}</td>
+    <td class="mono" style="color:var(--muted);">${escHtml(r.message)}</td>
+  </tr>`).join('');
+}
+
+function scheduleUpdatePoll(jobId) {
+  if (updatePollTimer) clearTimeout(updatePollTimer);
+  updatePollTimer = setTimeout(() => pollUpdateJob(jobId), 2000);
+}
+
+async function pollUpdateJob(jobId) {
+  const res = await fetch(`/api/v1/agent-updates/jobs/${jobId}`);
+  if (!res.ok) return;
+  const job = await res.json();
+  renderUpdateJob(job);
+  if (job.status === 'running') {
+    scheduleUpdatePoll(jobId);
+  } else {
+    loadHostsOverview({progressive: false});
+  }
+}
+
+function refreshStatusDurations() {
+  const nowMs = Date.now();
+  document.querySelectorAll('[data-status-since]').forEach(el => {
+    const sinceMs = Date.parse(el.dataset.statusSince || '');
+    if (Number.isNaN(sinceMs)) return;
+    const prefix = el.dataset.statusPrefix || '';
+    el.textContent = prefix + formatStatusDuration((nowMs - sinceMs) / 1000);
+  });
+}
+
+(function initHostsPage() {
+  let initialGroup = 'all';
+  if (location.hash && location.hash.startsWith('#group=')) {
+    initialGroup = decodeURIComponent(location.hash.slice('#group='.length));
+  } else {
+    try {
+      const saved = sessionStorage.getItem('hostops_hosts_group_tab');
+      if (saved) initialGroup = saved;
+    } catch (_) {}
+  }
+  _activeHostGroupTab = initialGroup;
+  if (INITIAL_ATTENTION) {
+    _activeAttentionFilter = INITIAL_ATTENTION;
+  } else if (INITIAL_FILTER && INITIAL_FILTER.type) {
+    if (INITIAL_FILTER.type === 'status') {
+      _activeStatusFilter = INITIAL_FILTER.value || 'all';
+    } else {
+      _activeChartFilter = INITIAL_FILTER;
+    }
+  }
+  onFleetSkipBinaryToggle();
+  loadHostsOverview({progressive: true});
+  startHostsAutoRefresh();
+  setInterval(refreshStatusDurations, 30000);
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,1119 @@
+{% extends "sp/base.html" %}
+{% block title %}{{ host.name }} - HostOps Mobile{% endblock %}
+{% block back_link %}<a href="/sp/hosts" class="sp-icon-btn" aria-label="Back to Hosts">&larr;</a>{% endblock %}
+{% block header_title %}{{ host.name }}{% endblock %}
+{% block pc_url %}/hosts/{{ host.id }}{% endblock %}
+
+{% block head_extra %}
+<script src="/static/vendor/chart.umd.min.js"></script>
+{% endblock %}
+
+{% block content %}
+<div class="sp-card">
+  <div class="sp-row-between">
+    <div class="sp-row-wrap">
+      <span class="sp-badge sp-badge-{{ host.status }}">{{ host.status }}</span>
+      {% if host.status in ('online', 'offline') and host.status_changed_at %}
+      <span class="mono sp-status-duration sp-status-duration-{{ host.status }}" data-status-since="{{ host.status_changed_at.strftime('%Y-%m-%dT%H:%M:%SZ') }}" data-status-prefix="for " title="Since {{ host.status_changed_at.strftime('%Y-%m-%d %H:%M UTC') }}">for {{ host.status_changed_at | format_duration_since }}</span>
+      {% endif %}
+      {% if host.connection_mode == 'reverse' %}
+      <span class="sp-badge sp-badge-reverse">{{ 'Tunnel Connected' if tunnel_connected else 'Reverse' }}</span>
+      {% else %}
+      <span class="sp-badge sp-badge-direct">Direct</span>
+      {% endif %}
+      {% for g in host.groups %}
+      <span class="sp-badge sp-badge-unknown" style="text-transform:none;">{{ g.name }}</span>
+      {% endfor %}
+    </div>
+    {% if user.role in ('admin', 'operator') %}
+    <button id="sp-refresh-host-btn" type="button" class="sp-btn sp-btn-sm sp-btn-primary" onclick="refreshHostInfo()">Refresh</button>
+    {% endif %}
+  </div>
+  <div class="sp-muted mono" style="margin-top:8px; word-break:break-word;">
+    {% if host.connection_mode == 'reverse' %}
+    {{ host.hostname or ('reverse' ~ (' (' ~ host.last_connected_ip ~ ')' if host.last_connected_ip else '')) }}
+    {% else %}
+    {{ host.hostname or host.endpoint_url }}
+    {% endif %}
+    &middot; {{ host.os_name }} {{ host.os_version }} &middot; {{ host.kernel }} ({{ host.arch }})
+  </div>
+  {% if host.last_error %}
+  <div class="sp-alert sp-alert-error" style="margin-top:8px; margin-bottom:0;">{{ host.last_error }}</div>
+  {% endif %}
+  <div id="sp-refresh-status" style="margin-top:6px;"></div>
+</div>
+
+{% if host_websites %}
+<div class="sp-card" style="padding:10px 12px;">
+  <div class="sp-kpi-label" style="margin-bottom:6px;">Linked Websites</div>
+  <div class="sp-row-wrap">
+    {% for w in host_websites %}
+    <a href="/websites?host_id={{ host.id }}" class="sp-badge sp-badge-{{ 'paused' if not w.is_enabled else w.status }}" style="text-transform:none;">
+      {{ w.name }} ({{ 'paused' if not w.is_enabled else w.status }}{% if w.tls_days_remaining is not none %} · TLS {{ w.tls_days_remaining }}d{% endif %})
+    </a>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<div class="sp-tabs">
+  <div class="sp-chips" style="margin-bottom:0;" id="sp-detail-tabs">
+    <button type="button" class="sp-chip active" data-tab="resources" onclick="switchSpTab('resources')">Resources</button>
+    {% if docker_summary %}
+    <button type="button" class="sp-chip" data-tab="docker" onclick="switchSpTab('docker')">Docker ({{ docker_summary.containers_running }}/{{ docker_summary.containers_total }})</button>
+    {% endif %}
+    {% if proxmox_summary %}
+    <button type="button" class="sp-chip" data-tab="proxmox" onclick="switchSpTab('proxmox')">Proxmox ({{ (proxmox_summary.qemu_running or 0) + (proxmox_summary.lxc_running or 0) }}/{{ (proxmox_summary.qemu_total or 0) + (proxmox_summary.lxc_total or 0) }})</button>
+    {% endif %}
+    {% if ceph_summary %}
+    <button type="button" class="sp-chip" data-tab="ceph" onclick="switchSpTab('ceph')">Ceph ({{ ceph_summary.health or 'UNKNOWN' }})</button>
+    {% endif %}
+    {% if hardware_storage_summary %}
+    <button type="button" id="sp-hw-storage-tab-btn" class="sp-chip" data-tab="hardware_storage" onclick="switchSpTab('hardware_storage')">RAID &amp; Disks ({{ hardware_storage_summary.health or 'UNKNOWN' }})</button>
+    {% endif %}
+    <button type="button" class="sp-chip" data-tab="sbom" onclick="switchSpTab('sbom')">SBOM &amp; CVEs ({{ vuln_count }})</button>
+    <button type="button" class="sp-chip" data-tab="logs" onclick="switchSpTab('logs')">Logs</button>
+  </div>
+</div>
+
+<!-- TAB: RESOURCES -->
+<section id="sp-tab-resources" class="sp-tab-panel active">
+  <div class="sp-row-between" style="margin-bottom:8px;">
+    <div class="sp-chips" style="margin-bottom:0;" id="sp-range-chips">
+      <button type="button" class="sp-chip" data-range="15m" onclick="loadSpMetrics('15m', this)">15m</button>
+      <button type="button" class="sp-chip active" data-range="1h" onclick="loadSpMetrics('1h', this)">1h</button>
+      <button type="button" class="sp-chip" data-range="6h" onclick="loadSpMetrics('6h', this)">6h</button>
+      <button type="button" class="sp-chip" data-range="24h" onclick="loadSpMetrics('24h', this)">24h</button>
+      <button type="button" class="sp-chip" data-range="7d" onclick="loadSpMetrics('7d', this)">7d</button>
+    </div>
+    <span id="sp-metrics-updated" class="sp-muted mono"></span>
+  </div>
+
+  <div class="sp-kpi-grid">
+    <div class="sp-kpi-card">
+      <div class="sp-kpi-label">CPU</div>
+      <div class="sp-kpi-value" id="sp-m-cpu">{% if latest_metric %}{{ "%.1f"|format(latest_metric.cpu_percent) }}%{% else %}-{% endif %}</div>
+      <div class="sp-kpi-sub mono" id="sp-m-agent-cpu">{% if latest_metric and latest_metric.agent_cpu_percent is not none %}Agent: {{ "%.2f"|format(latest_metric.agent_cpu_percent) }}%{% else %}Agent: -{% endif %}</div>
+    </div>
+    <div class="sp-kpi-card">
+      <div class="sp-kpi-label">Load Avg</div>
+      <div class="sp-kpi-value" style="font-size:17px;" id="sp-m-load">{% if latest_metric %}{{ "%.2f"|format(latest_metric.load1) }} / {{ "%.2f"|format(latest_metric.load5) }}{% else %}-{% endif %}</div>
+      <div class="sp-kpi-sub mono" id="sp-m-load15">{% if latest_metric %}15m: {{ "%.2f"|format(latest_metric.load15) }}{% else %}-{% endif %}</div>
+    </div>
+    <div class="sp-kpi-card">
+      <div class="sp-kpi-label">Memory Used</div>
+      <div class="sp-kpi-value" style="font-size:18px;" id="sp-m-mem">{% if latest_metric and latest_metric.mem_total_bytes %}{{ "%.0f"|format((latest_metric.mem_used_bytes / latest_metric.mem_total_bytes) * 100) }}%{% else %}-{% endif %}</div>
+      <div class="sp-kpi-sub mono" id="sp-m-mem-bytes">-</div>
+    </div>
+    <div class="sp-kpi-card">
+      <div class="sp-kpi-label">Root Disk</div>
+      <div class="sp-kpi-value" style="font-size:18px;" id="sp-m-disk">{% if latest_metric and latest_metric.disk_total_bytes %}{{ "%.0f"|format((latest_metric.disk_used_bytes / latest_metric.disk_total_bytes) * 100) }}%{% else %}-{% endif %}</div>
+      <div class="sp-kpi-sub mono" id="sp-m-disk-bytes">-</div>
+    </div>
+  </div>
+
+  <div class="sp-card">
+    <div class="sp-kpi-label" style="margin-bottom:8px;">CPU (%) &amp; Load1</div>
+    <div class="sp-chart-wrap"><canvas id="sp-chart-cpu"></canvas></div>
+  </div>
+  <div class="sp-card">
+    <div class="sp-kpi-label" style="margin-bottom:8px;">Memory Used (GB)</div>
+    <div class="sp-chart-wrap"><canvas id="sp-chart-mem"></canvas></div>
+  </div>
+  <div class="sp-card">
+    <div class="sp-kpi-label" style="margin-bottom:8px;">Network Throughput (KB/s)</div>
+    <div class="sp-chart-wrap"><canvas id="sp-chart-net"></canvas></div>
+  </div>
+  <div class="sp-card">
+    <div class="sp-kpi-label" style="margin-bottom:8px;">Disk I/O (KB/s)</div>
+    <div class="sp-chart-wrap"><canvas id="sp-chart-disk"></canvas></div>
+  </div>
+</section>
+
+<!-- TAB: DOCKER -->
+{% if docker_summary %}
+<section id="sp-tab-docker" class="sp-tab-panel">
+  <div class="sp-row-between" style="margin-bottom:8px;">
+    <span id="sp-docker-status" class="sp-muted">Loading...</span>
+    <button type="button" class="sp-btn sp-btn-sm" onclick="loadSpDocker(true)">Reload</button>
+  </div>
+  <div class="sp-kpi-grid" id="sp-docker-summary"></div>
+  <input id="sp-docker-filter" type="search" class="sp-input" placeholder="コンテナ名 / イメージで絞り込み..." oninput="renderSpDocker()" style="margin-bottom:8px;">
+  <div class="sp-chips" id="sp-docker-state-chips">
+    <button type="button" class="sp-chip active" onclick="setSpDockerState('all', this)">All</button>
+    <button type="button" class="sp-chip" onclick="setSpDockerState('running', this)">Running</button>
+    <button type="button" class="sp-chip" onclick="setSpDockerState('stopped', this)">Stopped</button>
+    <button type="button" class="sp-chip" onclick="setSpDockerState('unhealthy', this)">Unhealthy</button>
+  </div>
+  <div id="sp-docker-list"></div>
+</section>
+{% endif %}
+
+<!-- TAB: PROXMOX -->
+{% if proxmox_summary %}
+<section id="sp-tab-proxmox" class="sp-tab-panel">
+  <div class="sp-row-between" style="margin-bottom:8px;">
+    <span id="sp-pve-status" class="sp-muted">Loading...</span>
+    <button type="button" class="sp-btn sp-btn-sm" onclick="loadSpProxmox(true)">Reload</button>
+  </div>
+  <div class="sp-kpi-grid" id="sp-pve-summary"></div>
+  <input id="sp-pve-filter" type="search" class="sp-input" placeholder="VMID / ゲスト名 / タグで絞り込み..." oninput="renderSpProxmox()" style="margin-bottom:8px;">
+  <div class="sp-chips" id="sp-pve-state-chips">
+    <button type="button" class="sp-chip active" onclick="setSpPveFilter('all', this)">All</button>
+    <button type="button" class="sp-chip" onclick="setSpPveFilter('running', this)">Running</button>
+    <button type="button" class="sp-chip" onclick="setSpPveFilter('stopped', this)">Stopped</button>
+    <button type="button" class="sp-chip" onclick="setSpPveFilter('qemu', this)">KVM</button>
+    <button type="button" class="sp-chip" onclick="setSpPveFilter('lxc', this)">LXC</button>
+  </div>
+  <div id="sp-pve-guests"></div>
+  <div class="sp-section-title"><span>Storages</span></div>
+  <div id="sp-pve-storages"></div>
+</section>
+{% endif %}
+
+<!-- TAB: CEPH -->
+{% if ceph_summary %}
+<section id="sp-tab-ceph" class="sp-tab-panel">
+  <div class="sp-row-between" style="margin-bottom:8px;">
+    <span id="sp-ceph-status" class="sp-muted">Loading...</span>
+    <button type="button" class="sp-btn sp-btn-sm" onclick="loadSpCeph(true)">Reload</button>
+  </div>
+  <div id="sp-ceph-alert"></div>
+  <div class="sp-kpi-grid" id="sp-ceph-summary"></div>
+  <div class="sp-section-title"><span>Pools</span></div>
+  <div id="sp-ceph-pools"></div>
+  <div class="sp-section-title">
+    <span>OSDs</span>
+    <label class="sp-muted" style="text-transform:none; font-weight:500;">
+      <input type="checkbox" id="sp-ceph-ab-only" onchange="renderSpCephOsds()"> Abnormal only
+    </label>
+  </div>
+  <div id="sp-ceph-osds"></div>
+</section>
+{% endif %}
+
+<!-- TAB: HARDWARE STORAGE (RAID & SMART) -->
+{% if hardware_storage_summary %}
+<section id="sp-tab-hardware_storage" class="sp-tab-panel">
+  <div class="sp-row-between" style="margin-bottom:8px;">
+    <span id="sp-hw-status" class="sp-muted">Loading...</span>
+    <button type="button" class="sp-btn sp-btn-sm" onclick="loadSpHardwareStorage(true)">Reload</button>
+  </div>
+  <div id="sp-hw-alert"></div>
+  <div class="sp-kpi-grid" id="sp-hw-summary"></div>
+  <div class="sp-section-title">
+    <span>Devices</span>
+    <label class="sp-muted" style="text-transform:none; font-weight:500;">
+      <input type="checkbox" id="sp-hw-ab-only" onchange="renderSpHardwareStorage()"> Abnormal only
+    </label>
+  </div>
+  <div id="sp-hw-raid"></div>
+  <div id="sp-hw-smart"></div>
+</section>
+{% endif %}
+
+<!-- TAB: SBOM & CVEs -->
+<section id="sp-tab-sbom" class="sp-tab-panel">
+  <div class="sp-card">
+    <div class="sp-row-between">
+      <div>
+        <div class="sp-kpi-label">Latest SBOM Snapshot</div>
+        <div class="mono" style="font-size:13px; margin-top:2px;">
+          {% if latest_snapshot %}
+          {{ latest_snapshot.component_count }} pkgs ({{ latest_snapshot.format }})
+          {% else %}
+          Not collected yet
+          {% endif %}
+        </div>
+      </div>
+      <div class="sp-row-wrap" id="sp-cve-sev-badges">
+        <span class="sp-badge sp-badge-critical">C:-</span>
+        <span class="sp-badge sp-badge-high">H:-</span>
+        <span class="sp-badge sp-badge-medium">M:-</span>
+        <span class="sp-badge sp-badge-low">L:-</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sp-row-between" style="margin-bottom:8px;">
+    <span id="sp-cve-status" class="sp-muted">タブ表示時に読み込みます</span>
+    <button type="button" class="sp-btn sp-btn-sm" onclick="loadSpVulns(true)">Reload</button>
+  </div>
+
+  <div class="sp-chips" id="sp-cve-fix-chips">
+    <button type="button" class="sp-chip active" data-fix="ALL" onclick="filterSpCvesByFix('ALL', this)">All ({{ vuln_count }})</button>
+    <button type="button" class="sp-chip" data-fix="FIX_AVAILABLE" onclick="filterSpCvesByFix('FIX_AVAILABLE', this)">修正提供済 (-)</button>
+    <button type="button" class="sp-chip" data-fix="NO_FIX" onclick="filterSpCvesByFix('NO_FIX', this)">修正提供前 (-)</button>
+  </div>
+
+  <div class="sp-chips" id="sp-cve-sev-chips">
+    <button type="button" class="sp-chip active" data-sev="ALL" onclick="filterSpCves('ALL', this)">All ({{ vuln_count }})</button>
+    <button type="button" class="sp-chip" data-sev="CRITICAL" onclick="filterSpCves('CRITICAL', this)">Critical (-)</button>
+    <button type="button" class="sp-chip" data-sev="HIGH" onclick="filterSpCves('HIGH', this)">High (-)</button>
+    <button type="button" class="sp-chip" data-sev="MEDIUM" onclick="filterSpCves('MEDIUM', this)">Medium (-)</button>
+    <button type="button" class="sp-chip" data-sev="LOW" onclick="filterSpCves('LOW', this)">Low (-)</button>
+  </div>
+
+  <div id="sp-cve-list">
+    <div class="sp-card sp-muted">Loading vulnerabilities...</div>
+  </div>
+
+  <div class="sp-section-title"><span>Package Search</span></div>
+  <div class="sp-card">
+    <form onsubmit="searchSpPackages(event)" class="sp-form-stack">
+      <input id="sp-pkg-q" type="search" class="sp-input" placeholder="パッケージ名・PURL・バージョン...">
+      <div class="sp-form-row-2">
+        <select id="sp-pkg-scope" class="sp-select">
+          <option value="">All (Host + Containers)</option>
+          <option value="host">Host only</option>
+          <option value="container">Containers only</option>
+        </select>
+        <select id="sp-pkg-vuln-status" class="sp-select">
+          <option value="">All Packages</option>
+          <option value="vulnerable">Vulnerable (All)</option>
+          <option value="fix_available">Fix Available (修正提供済)</option>
+          <option value="no_fix">No Fix Yet (修正提供前)</option>
+        </select>
+      </div>
+      <div class="sp-row-between">
+        <span class="sp-muted" style="font-size:11px;">修正状態・スコープで絞り込み</span>
+        <button type="submit" class="sp-btn sp-btn-sm sp-btn-primary">Search</button>
+      </div>
+    </form>
+  </div>
+  <div id="sp-pkg-results"></div>
+</section>
+
+<!-- TAB: LOGS -->
+<section id="sp-tab-logs" class="sp-tab-panel">
+  {% if user.role in ('admin', 'operator') %}
+  <div class="sp-card">
+    <form onsubmit="searchSpLogs(event)" class="sp-form-stack">
+      <div class="sp-form-row-2">
+        <select id="sp-l-source" class="sp-select" onchange="toggleSpLogSource()">
+          <option value="journald">journald</option>
+          <option value="file">log file</option>
+        </select>
+        <select id="sp-l-prio" class="sp-select">
+          <option value="">All priorities</option>
+          <option value="3">err (0-3)</option>
+          <option value="4">warning (0-4)</option>
+          <option value="6">info (0-6)</option>
+        </select>
+      </div>
+      <div id="sp-l-unit-wrap">
+        <input id="sp-l-unit" type="text" class="sp-input" placeholder="unit (例: nginx, sshd)">
+      </div>
+      <div id="sp-l-path-wrap" style="display:none;">
+        <input id="sp-l-path" type="text" class="sp-input" placeholder="/var/log/syslog" value="/var/log/syslog">
+      </div>
+      <input id="sp-l-query" type="search" class="sp-input" placeholder="キーワード検索 (例: error, timeout)">
+      <div class="sp-form-row-2">
+        <button type="submit" class="sp-btn sp-btn-primary">Search</button>
+        <button id="sp-l-tail-btn" type="button" class="sp-btn" onclick="toggleSpLogTail()">Start Live Tail</button>
+      </div>
+    </form>
+  </div>
+  <div id="sp-log-output" class="sp-log-viewer">検索条件を指定して Search または Live Tail を開始してください。</div>
+  {% else %}
+  <div class="sp-card">
+    <div class="sp-alert" style="margin-bottom:0;">
+      Logs search and Live Tail require <strong>operator</strong> or <strong>admin</strong> role. (Current role: <span class="mono">{{ user.role }}</span>)
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const HOST_ID = {{ host.id|tojson }};
+const spCharts = {};
+let spDockerData = null;
+let spDockerState = 'all';
+let spPveData = null;
+let spPveFilter = 'all';
+let spCephData = null;
+let spHwStorageData = null;
+let spVulnsData = null;
+let spVulnsSevFilter = 'ALL';
+let spVulnsFixFilter = 'ALL';
+let spLogTailWs = null;
+
+function switchSpTab(name) {
+  document.querySelectorAll('#sp-detail-tabs .sp-chip').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === name);
+  });
+  document.querySelectorAll('.sp-tab-panel').forEach(p => {
+    p.classList.toggle('active', p.id === `sp-tab-${name}`);
+  });
+  if (name !== 'logs' && spLogTailWs) {
+    stopSpLogTail();
+  }
+  if (name === 'docker' && !spDockerData) loadSpDocker(false);
+  if (name === 'proxmox' && !spPveData) loadSpProxmox(false);
+  if (name === 'ceph' && !spCephData) loadSpCeph(false);
+  if (name === 'hardware_storage' && !spHwStorageData) loadSpHardwareStorage(false);
+  if (name === 'sbom' && !spVulnsData) loadSpVulns(false);
+}
+
+async function refreshHostInfo() {
+  const btn = document.getElementById('sp-refresh-host-btn');
+  const statusEl = document.getElementById('sp-refresh-status');
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.innerHTML = '<div class="sp-muted">Connecting to agent...</div>';
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/test`, { method: 'POST' });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (statusEl) statusEl.innerHTML = `<div class="sp-alert sp-alert-error">${escHtml(formatApiError(data, 'Refresh failed'))}</div>`;
+      return;
+    }
+    window.location.reload();
+  } catch (err) {
+    if (statusEl) statusEl.innerHTML = '<div class="sp-alert sp-alert-error">通信エラーが発生しました。</div>';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function makeSpChart(canvasId, datasets) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas || typeof Chart === 'undefined') return;
+  if (spCharts[canvasId]) spCharts[canvasId].destroy();
+  spCharts[canvasId] = new Chart(canvas, {
+    type: 'line',
+    data: { labels: [], datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { color: '#cbd5e1', boxWidth: 10, font: { size: 11 } } } },
+      scales: {
+        x: { ticks: { color: '#94a3b8', maxTicksLimit: 5, font: { size: 10 } }, grid: { color: 'rgba(51,65,85,0.4)' } },
+        y: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { color: 'rgba(51,65,85,0.4)' }, beginAtZero: true }
+      }
+    }
+  });
+}
+
+async function loadSpMetrics(range, btn) {
+  if (btn) {
+    document.querySelectorAll('#sp-range-chips .sp-chip').forEach(el => el.classList.remove('active'));
+    btn.classList.add('active');
+  }
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/metrics?range=${encodeURIComponent(range)}`);
+    if (!res.ok) return;
+    const rows = await res.json();
+    const updEl = document.getElementById('sp-metrics-updated');
+    if (updEl) updEl.textContent = `${rows.length} pts`;
+    if (rows.length > 0) {
+      const last = rows[rows.length - 1];
+      document.getElementById('sp-m-cpu').textContent = `${Number(last.cpu_percent || 0).toFixed(1)}%`;
+      document.getElementById('sp-m-agent-cpu').textContent = last.agent_cpu_percent !== null && last.agent_cpu_percent !== undefined
+        ? `Agent: ${Number(last.agent_cpu_percent).toFixed(2)}%`
+        : 'Agent: -';
+      document.getElementById('sp-m-load').textContent = `${Number(last.load1 || 0).toFixed(2)} / ${Number(last.load5 || 0).toFixed(2)}`;
+      document.getElementById('sp-m-load15').textContent = `15m: ${Number(last.load15 || 0).toFixed(2)}`;
+      if (last.mem_total_bytes) {
+        const pct = (last.mem_used_bytes / last.mem_total_bytes) * 100;
+        document.getElementById('sp-m-mem').textContent = `${pct.toFixed(0)}%`;
+        document.getElementById('sp-m-mem-bytes').textContent = `${fmtBytes(last.mem_used_bytes)} / ${fmtBytes(last.mem_total_bytes)}`;
+      }
+      if (last.disk_total_bytes) {
+        const dpct = (last.disk_used_bytes / last.disk_total_bytes) * 100;
+        document.getElementById('sp-m-disk').textContent = `${dpct.toFixed(0)}%`;
+        document.getElementById('sp-m-disk-bytes').textContent = `${fmtBytes(last.disk_used_bytes)} / ${fmtBytes(last.disk_total_bytes)}`;
+      }
+    }
+
+    const labels = rows.map(r => {
+      const d = new Date(r.collected_at);
+      return Number.isNaN(d.getTime()) ? r.collected_at : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    });
+
+    makeSpChart('sp-chart-cpu', [
+      { label: 'CPU %', data: rows.map(r => r.cpu_percent), borderColor: '#38bdf8', tension: 0.2, pointRadius: 0 },
+      { label: 'Load1', data: rows.map(r => r.load1), borderColor: '#f59e0b', tension: 0.2, pointRadius: 0 }
+    ]);
+    spCharts['sp-chart-cpu'].data.labels = labels;
+    spCharts['sp-chart-cpu'].update();
+
+    makeSpChart('sp-chart-mem', [
+      { label: 'Used GB', data: rows.map(r => +(r.mem_used_bytes / 1073741824).toFixed(2)), borderColor: '#22c55e', tension: 0.2, pointRadius: 0 }
+    ]);
+    spCharts['sp-chart-mem'].data.labels = labels;
+    spCharts['sp-chart-mem'].update();
+
+    makeSpChart('sp-chart-net', [
+      { label: 'RX KB/s', data: rows.map(r => +(r.net_rx_bps / 1024).toFixed(1)), borderColor: '#38bdf8', tension: 0.2, pointRadius: 0 },
+      { label: 'TX KB/s', data: rows.map(r => +(r.net_tx_bps / 1024).toFixed(1)), borderColor: '#a855f7', tension: 0.2, pointRadius: 0 }
+    ]);
+    spCharts['sp-chart-net'].data.labels = labels;
+    spCharts['sp-chart-net'].update();
+
+    makeSpChart('sp-chart-disk', [
+      { label: 'Read KB/s', data: rows.map(r => +(r.disk_read_bps / 1024).toFixed(1)), borderColor: '#4ade80', tension: 0.2, pointRadius: 0 },
+      { label: 'Write KB/s', data: rows.map(r => +(r.disk_write_bps / 1024).toFixed(1)), borderColor: '#fb7185', tension: 0.2, pointRadius: 0 }
+    ]);
+    spCharts['sp-chart-disk'].data.labels = labels;
+    spCharts['sp-chart-disk'].update();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+/* ---------- DOCKER ---------- */
+async function loadSpDocker(force) {
+  const statusEl = document.getElementById('sp-docker-status');
+  const sumEl = document.getElementById('sp-docker-summary');
+  if (!statusEl) return;
+  statusEl.textContent = 'Loading Docker containers...';
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/docker`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      statusEl.textContent = formatApiError(err, `HTTP ${res.status}`);
+      return;
+    }
+    spDockerData = await res.json();
+    const containers = spDockerData.containers || [];
+    const running = containers.filter(c => c.state === 'running').length;
+    const unhealthy = containers.filter(c => c.health === 'unhealthy').length;
+    const stopped = containers.filter(c => c.state !== 'running' && c.state !== 'paused').length;
+    if (sumEl) {
+      sumEl.innerHTML = `
+        <div class="sp-kpi-card"><div class="sp-kpi-label">Running</div><div class="sp-kpi-value">${running} / ${containers.length}</div></div>
+        <div class="sp-kpi-card"><div class="sp-kpi-label">Stopped / Unhealthy</div><div class="sp-kpi-value" style="color:${unhealthy ? '#f87171' : '#f8fafc'};">${stopped} / ${unhealthy}</div></div>
+      `;
+    }
+    renderSpDocker();
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + (err.message || String(err));
+  }
+}
+
+function setSpDockerState(state, btn) {
+  spDockerState = state;
+  document.querySelectorAll('#sp-docker-state-chips .sp-chip').forEach(el => el.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderSpDocker();
+}
+
+function renderSpDocker() {
+  const listEl = document.getElementById('sp-docker-list');
+  const statusEl = document.getElementById('sp-docker-status');
+  if (!listEl || !spDockerData) return;
+  if (!spDockerData.available) {
+    if (statusEl) statusEl.textContent = spDockerData.reason || 'Docker unavailable';
+    listEl.innerHTML = '<div class="sp-card sp-muted">Docker is not running.</div>';
+    return;
+  }
+  const q = (document.getElementById('sp-docker-filter')?.value || '').trim().toLowerCase();
+  const all = spDockerData.containers || [];
+  const rows = all.filter(c => {
+    if (spDockerState === 'running' && c.state !== 'running') return false;
+    if (spDockerState === 'stopped' && (c.state === 'running' || c.state === 'paused')) return false;
+    if (spDockerState === 'unhealthy' && c.health !== 'unhealthy') return false;
+    if (!q) return true;
+    return (c.name || '').toLowerCase().includes(q)
+      || (c.image || '').toLowerCase().includes(q)
+      || (c.compose_project || '').toLowerCase().includes(q);
+  });
+  if (statusEl) statusEl.textContent = `${rows.length} / ${all.length} containers`;
+  listEl.innerHTML = rows.map(c => {
+    const stateCls = c.state === 'running' ? 'sp-badge-running' : (c.state === 'paused' ? 'sp-badge-paused' : 'sp-badge-stopped');
+    const healthBadge = c.health ? ` <span class="sp-badge ${c.health === 'healthy' ? 'sp-badge-online' : (c.health === 'unhealthy' ? 'sp-badge-offline' : 'sp-badge-pending')}">${escHtml(c.health)}</span>` : '';
+    const stats = c.stats_available
+      ? `CPU ${(c.cpu_percent || 0).toFixed(1)}% · Mem ${fmtBytes(c.mem_usage_bytes || 0)}${c.mem_limit_bytes ? ' / ' + fmtBytes(c.mem_limit_bytes) : ''}`
+      : 'Stats unavailable';
+    return `<div class="sp-card">
+      <div class="sp-row-between">
+        <strong style="word-break:break-all;">${escHtml(c.name)}</strong>
+        <div><span class="sp-badge ${stateCls}">${escHtml(c.state)}</span>${healthBadge}</div>
+      </div>
+      <div class="sp-muted mono" style="margin-top:4px; word-break:break-all;">${escHtml(c.image)}</div>
+      <div class="sp-muted mono" style="margin-top:4px;">${escHtml(stats)}</div>
+      <div class="sp-muted" style="margin-top:2px; font-size:11px;">${escHtml(c.status || '-')}</div>
+    </div>`;
+  }).join('') || '<div class="sp-card sp-muted">No matching containers.</div>';
+}
+
+/* ---------- PROXMOX ---------- */
+async function loadSpProxmox(force) {
+  const statusEl = document.getElementById('sp-pve-status');
+  const sumEl = document.getElementById('sp-pve-summary');
+  const storEl = document.getElementById('sp-pve-storages');
+  if (!statusEl) return;
+  statusEl.textContent = 'Loading Proxmox VE...';
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/proxmox`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      statusEl.textContent = formatApiError(err, `HTTP ${res.status}`);
+      return;
+    }
+    spPveData = await res.json();
+    const node = spPveData.node || {};
+    const guests = spPveData.guests || [];
+    const storages = spPveData.storages || [];
+    const qRun = guests.filter(g => g.type === 'qemu' && g.status === 'running').length;
+    const qTotal = guests.filter(g => g.type === 'qemu').length;
+    const lRun = guests.filter(g => g.type === 'lxc' && g.status === 'running').length;
+    const lTotal = guests.filter(g => g.type === 'lxc').length;
+    if (sumEl) {
+      sumEl.innerHTML = `
+        <div class="sp-kpi-card"><div class="sp-kpi-label">KVM / LXC Running</div><div class="sp-kpi-value">${qRun}/${qTotal} · ${lRun}/${lTotal}</div><div class="sp-kpi-sub">${escHtml(node.node_name || '-')}</div></div>
+        <div class="sp-kpi-card"><div class="sp-kpi-label">Cluster / PVE</div><div class="sp-kpi-value" style="font-size:16px;">${escHtml(node.pve_version ? 'v' + node.pve_version : '-')}</div><div class="sp-kpi-sub">${escHtml(node.cluster_name || 'Standalone')}</div></div>
+      `;
+    }
+    renderSpProxmox();
+    if (storEl) {
+      storEl.innerHTML = storages.map(st => `<div class="sp-card">
+        <div class="sp-row-between">
+          <strong class="mono">${escHtml(st.storage)}</strong>
+          <span class="sp-badge ${st.active ? 'sp-badge-online' : 'sp-badge-skipped'}">${st.active ? 'Active' : 'Inactive'}</span>
+        </div>
+        <div class="sp-muted mono" style="margin-top:4px;">${escHtml(st.type)} · ${fmtBytes(st.used_bytes || 0)} / ${fmtBytes(st.total_bytes || 0)} (${(st.used_percent || 0).toFixed(1)}%)</div>
+      </div>`).join('') || '<div class="sp-card sp-muted">No storages reported.</div>';
+    }
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + (err.message || String(err));
+  }
+}
+
+function setSpPveFilter(val, btn) {
+  spPveFilter = val;
+  document.querySelectorAll('#sp-pve-state-chips .sp-chip').forEach(el => el.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderSpProxmox();
+}
+
+function renderSpProxmox() {
+  const listEl = document.getElementById('sp-pve-guests');
+  const statusEl = document.getElementById('sp-pve-status');
+  if (!listEl || !spPveData) return;
+  if (!spPveData.available) {
+    if (statusEl) statusEl.textContent = spPveData.reason || 'Proxmox unavailable';
+    listEl.innerHTML = '<div class="sp-card sp-muted">Proxmox VE not detected.</div>';
+    return;
+  }
+  const q = (document.getElementById('sp-pve-filter')?.value || '').trim().toLowerCase();
+  const all = spPveData.guests || [];
+  const rows = all.filter(g => {
+    if (spPveFilter === 'running' && g.status !== 'running') return false;
+    if (spPveFilter === 'stopped' && g.status === 'running') return false;
+    if (spPveFilter === 'qemu' && g.type !== 'qemu') return false;
+    if (spPveFilter === 'lxc' && g.type !== 'lxc') return false;
+    if (!q) return true;
+    return String(g.vmid).includes(q)
+      || (g.name || '').toLowerCase().includes(q)
+      || (g.tags || []).some(t => t.toLowerCase().includes(q));
+  });
+  if (statusEl) statusEl.textContent = `${rows.length} / ${all.length} guests`;
+  listEl.innerHTML = rows.map(g => {
+    const stCls = g.status === 'running' ? 'sp-badge-running' : 'sp-badge-stopped';
+    const memTxt = g.mem_limit_bytes ? `${fmtBytes(g.mem_usage_bytes || 0)} / ${fmtBytes(g.mem_limit_bytes)}` : fmtBytes(g.mem_usage_bytes || 0);
+    return `<div class="sp-card">
+      <div class="sp-row-between">
+        <div><span class="sp-badge sp-badge-low">${escHtml((g.type || '').toUpperCase())}</span> <strong>${g.vmid} · ${escHtml(g.name)}</strong></div>
+        <span class="sp-badge ${stCls}">${escHtml(g.status)}</span>
+      </div>
+      <div class="sp-muted mono" style="margin-top:6px;">CPU ${(g.cpu_percent || 0).toFixed(1)}%${g.cpus ? ` (${g.cpus}c)` : ''} · Mem ${memTxt} · Up ${fmtUptimeSec(g.uptime_sec)}</div>
+    </div>`;
+  }).join('') || '<div class="sp-card sp-muted">No matching guests.</div>';
+}
+
+/* ---------- CEPH ---------- */
+async function loadSpCeph(force) {
+  const statusEl = document.getElementById('sp-ceph-status');
+  const alertEl = document.getElementById('sp-ceph-alert');
+  const sumEl = document.getElementById('sp-ceph-summary');
+  const poolsEl = document.getElementById('sp-ceph-pools');
+  if (!statusEl) return;
+  statusEl.textContent = 'Loading Ceph status...';
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/ceph`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      statusEl.textContent = formatApiError(err, `HTTP ${res.status}`);
+      return;
+    }
+    spCephData = await res.json();
+    if (!spCephData.available || !spCephData.summary) {
+      statusEl.textContent = spCephData.reason || 'Ceph unavailable';
+      return;
+    }
+    const s = spCephData.summary;
+    const hCls = s.health === 'HEALTH_OK' ? 'sp-badge-health_ok' : (s.health === 'HEALTH_WARN' ? 'sp-badge-health_warn' : 'sp-badge-health_err');
+    if (sumEl) {
+      sumEl.innerHTML = `
+        <div class="sp-kpi-card"><div class="sp-kpi-label">Health</div><div class="sp-kpi-value" style="font-size:15px;"><span class="sp-badge ${hCls}">${escHtml(s.health || 'UNKNOWN')}</span></div><div class="sp-kpi-sub mono">MON ${(s.quorum_names || []).length}/${s.mon_count || 0} · OSD ${s.osds_up}/${s.osds_total}</div></div>
+        <div class="sp-kpi-card"><div class="sp-kpi-label">Capacity</div><div class="sp-kpi-value" style="font-size:18px;">${(s.used_percent || 0).toFixed(1)}%</div><div class="sp-kpi-sub mono">${fmtBytes(s.bytes_used || 0)} / ${fmtBytes(s.bytes_total || 0)}</div></div>
+      `;
+    }
+    const checks = s.health_checks || [];
+    if (alertEl) {
+      alertEl.innerHTML = checks.map(c => `<div class="sp-alert sp-alert-error"><strong class="mono">${escHtml(c.code)}</strong>: ${escHtml(c.summary)}</div>`).join('');
+    }
+    const pools = spCephData.pools || [];
+    if (poolsEl) {
+      poolsEl.innerHTML = pools.map(p => `<div class="sp-card">
+        <div class="sp-row-between"><strong class="mono">${escHtml(p.name)}</strong><span class="sp-muted mono">${(p.used_percent || 0).toFixed(1)}%</span></div>
+        <div class="sp-muted mono" style="margin-top:4px;">${fmtBytes(p.used_bytes || 0)} / ${fmtBytes(p.max_avail_bytes || 0)} · PG ${p.pg_num || 0}</div>
+      </div>`).join('') || '<div class="sp-card sp-muted">No pools reported.</div>';
+    }
+    statusEl.textContent = `${pools.length} pools · ${(spCephData.osds || []).length} OSDs`;
+    renderSpCephOsds();
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + (err.message || String(err));
+  }
+}
+
+function renderSpCephOsds() {
+  const osdsEl = document.getElementById('sp-ceph-osds');
+  if (!osdsEl || !spCephData) return;
+  const abOnly = !!document.getElementById('sp-ceph-ab-only')?.checked;
+  const rows = (spCephData.osds || []).filter(o => !abOnly || o.status !== 'up' || !o.in);
+  osdsEl.innerHTML = rows.map(o => `<div class="sp-card">
+    <div class="sp-row-between">
+      <strong class="mono">${escHtml(o.name)}</strong>
+      <div>
+        <span class="sp-badge ${o.status === 'up' ? 'sp-badge-online' : 'sp-badge-offline'}">${escHtml(o.status)}</span>
+        <span class="sp-badge ${o.in ? 'sp-badge-low' : 'sp-badge-pending'}">${o.in ? 'in' : 'out'}</span>
+      </div>
+    </div>
+    <div class="sp-muted mono" style="margin-top:4px;">${escHtml(o.host || '-')} · ${escHtml(o.device_class || '-')} · ${(o.used_percent || 0).toFixed(1)}% (${o.pgs || 0} PGs)</div>
+  </div>`).join('') || '<div class="sp-card sp-muted">No matching OSDs.</div>';
+}
+
+/* ---------- HARDWARE STORAGE (RAID & SMART) ---------- */
+function spHwBadgeClass(health) {
+  const h = (health || 'UNKNOWN').toUpperCase();
+  if (h === 'OK') return 'sp-badge-online';
+  if (h === 'WARN') return 'sp-badge-pending';
+  if (h === 'CRITICAL') return 'sp-badge-offline';
+  return 'sp-badge-low';
+}
+
+async function loadSpHardwareStorage(force) {
+  const statusEl = document.getElementById('sp-hw-status');
+  if (!statusEl) return;
+  statusEl.textContent = force ? 'Refreshing RAID & S.M.A.R.T....' : 'Loading RAID & S.M.A.R.T....';
+  try {
+    const qs = force ? '?refresh=true' : '';
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/hardware-storage${qs}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      statusEl.textContent = formatApiError(err, `HTTP ${res.status}`);
+      return;
+    }
+    spHwStorageData = await res.json();
+    renderSpHardwareStorage();
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + (err.message || String(err));
+  }
+}
+
+function renderSpHardwareStorage() {
+  const statusEl = document.getElementById('sp-hw-status');
+  const alertEl = document.getElementById('sp-hw-alert');
+  const sumEl = document.getElementById('sp-hw-summary');
+  const raidEl = document.getElementById('sp-hw-raid');
+  const smartEl = document.getElementById('sp-hw-smart');
+  if (!statusEl || !spHwStorageData) return;
+
+  if (!spHwStorageData.available) {
+    statusEl.textContent = spHwStorageData.reason || 'Unavailable';
+    if (raidEl) raidEl.innerHTML = '';
+    if (smartEl) smartEl.innerHTML = '';
+    return;
+  }
+
+  const raid = spHwStorageData.raid || { controllers: [], errors: [] };
+  const smart = spHwStorageData.smart || { disks: [], errors: [] };
+  const sum = spHwStorageData.summary || {};
+  const ctrls = raid.controllers || [];
+  const disks = smart.disks || [];
+  const abOnly = !!document.getElementById('sp-hw-ab-only')?.checked;
+
+  if (alertEl) {
+    const errs = [...(raid.errors || []), ...(smart.errors || [])];
+    if (spHwStorageData.health === 'CRITICAL' || spHwStorageData.health === 'WARN' || errs.length) {
+      alertEl.innerHTML = `<div class="sp-alert sp-alert-error">Status: <strong>${escHtml(spHwStorageData.health || 'UNKNOWN')}</strong>${errs.length ? ' · ' + errs.map(escHtml).join('; ') : ''}</div>`;
+    } else {
+      alertEl.innerHTML = '';
+    }
+  }
+
+  if (sumEl) {
+    const spHwHealth = (spHwStorageData.health || 'UNKNOWN').toUpperCase();
+    const spHwTabBtn = document.getElementById('sp-hw-storage-tab-btn');
+    if (spHwTabBtn) spHwTabBtn.textContent = `RAID & Disks (${spHwHealth})`;
+    sumEl.innerHTML = `
+      <div class="sp-kpi-card"><div class="sp-kpi-label">Health</div><div class="sp-kpi-value" style="font-size:15px;"><span class="sp-badge ${spHwBadgeClass(spHwStorageData.health)}">${escHtml(spHwStorageData.health || 'UNKNOWN')}</span></div><div class="sp-kpi-sub mono">Ctrl ${ctrls.length} · LD ${sum.logical_drives_total ?? 0}</div></div>
+      <div class="sp-kpi-card"><div class="sp-kpi-label">Disks / Temp</div><div class="sp-kpi-value" style="font-size:16px;">PD ${sum.physical_drives_total ?? 0} / SMART ${disks.length}</div><div class="sp-kpi-sub mono">${sum.max_temperature_c != null ? `Max ${sum.max_temperature_c}°C` : 'Temp -'} · smartd ${smart.smartd_active ? 'active' : 'off'}</div></div>
+    `;
+  }
+
+  if (raidEl) {
+    const cards = [];
+    ctrls.forEach(c => {
+      if (!abOnly || c.health !== 'OK') {
+        cards.push(`<div class="sp-card">
+          <div class="sp-row-between"><strong class="mono">${escHtml(c.tool)} ${escHtml(c.id)} · ${escHtml(c.model || '-')}</strong><span class="sp-badge ${spHwBadgeClass(c.health)}">${escHtml(c.health)}</span></div>
+          <div class="sp-muted mono" style="margin-top:4px;">Ctrl: ${escHtml(c.controller_status || '-')} · Cache: ${escHtml(c.cache_status || '-')} · Bat: ${escHtml(c.battery_status || '-')}</div>
+        </div>`);
+      }
+      (c.logical_drives || []).filter(ld => !abOnly || ld.health !== 'OK').forEach(ld => {
+        cards.push(`<div class="sp-card">
+          <div class="sp-row-between"><strong class="mono">${escHtml(ld.id)} (${escHtml(ld.raid_level || '-')})</strong><span class="sp-badge ${spHwBadgeClass(ld.health)}">${escHtml(ld.status || ld.health)}</span></div>
+          <div class="sp-muted mono" style="margin-top:4px;">${escHtml(ld.array || '-')} · ${escHtml(ld.size || '-')} ${ld.disk_name ? '· ' + escHtml(ld.disk_name) : ''}</div>
+        </div>`);
+      });
+      (c.physical_drives || []).filter(pd => !abOnly || pd.health !== 'OK').forEach(pd => {
+        cards.push(`<div class="sp-card">
+          <div class="sp-row-between"><strong class="mono">PD ${escHtml(pd.location)} (${escHtml(pd.interface || '-')})</strong><span class="sp-badge ${spHwBadgeClass(pd.health)}">${escHtml(pd.status || pd.health)}</span></div>
+          <div class="sp-muted mono" style="margin-top:4px;">${escHtml(pd.size || '-')} · ${escHtml(pd.model || '-')}${pd.temperature_c != null ? ` · ${pd.temperature_c}°C` : ''}${pd.wear_remaining_pct != null ? ` · Wear rem ${pd.wear_remaining_pct}%` : ''}</div>
+        </div>`);
+      });
+    });
+    raidEl.innerHTML = (ctrls.length ? '<div class="sp-section-title"><span>RAID</span></div>' : '') + (cards.join('') || (ctrls.length ? '<div class="sp-card sp-muted">No matching RAID entries.</div>' : ''));
+  }
+
+  if (smartEl) {
+    const sCards = disks.filter(d => !abOnly || d.health !== 'OK').map(d => `<div class="sp-card">
+      <div class="sp-row-between"><strong class="mono">${escHtml(d.device)} (${escHtml(d.media_type || d.protocol || '-')})</strong><span class="sp-badge ${spHwBadgeClass(d.health)}">${escHtml(d.health)}</span></div>
+      <div class="sp-muted mono" style="margin-top:4px;">${escHtml(d.model || '-')}${d.temperature_c != null ? ` · ${d.temperature_c}°C` : ''}${d.power_on_hours != null ? ` · ${d.power_on_hours}h` : ''}${d.health_reason ? ' · ' + escHtml(d.health_reason) : ''}</div>
+    </div>`);
+    smartEl.innerHTML = (smart.available ? '<div class="sp-section-title"><span>S.M.A.R.T.</span></div>' : '') + (sCards.join('') || (smart.available ? '<div class="sp-card sp-muted">No matching S.M.A.R.T. disks.</div>' : ''));
+  }
+
+  statusEl.textContent = `${ctrls.length} ctrl · ${disks.length} S.M.A.R.T. disks`;
+}
+
+/* ---------- SBOM & CVEs ---------- */
+function _isSpVulnFixAvailable(v) {
+  if (typeof v.fix_available === 'boolean') return v.fix_available;
+  return !!(v.fixed_version && String(v.fixed_version).trim());
+}
+
+function _renderSpVulnCard(v) {
+  const sev = (v.severity || 'UNKNOWN').toUpperCase();
+  const isFixAvail = _isSpVulnFixAvailable(v);
+  const contBadge = v.scope === 'container'
+    ? ` <span class="sp-badge sp-badge-unknown" title="${escHtml(v.container_image || '')}">🐳 ${escHtml(v.container_name || 'container')}</span>`
+    : '';
+  const fixedPart = isFixAvail
+    ? ` &rarr; <span style="color:#4ade80;">fixed ${escHtml(v.fixed_version)}</span>`
+    : '';
+  const fixStatusBadge = isFixAvail
+    ? `<span class="sp-badge sp-badge-fix-available">Fixあり</span>`
+    : `<span class="sp-badge sp-badge-no-fix">未提供</span>`;
+  const summaryPart = v.summary
+    ? `<div class="sp-muted" style="margin-top:4px; word-break:break-word;">${escHtml(v.summary)}</div>`
+    : '';
+  return `<div class="sp-card sp-cve-item" data-severity="${escHtml(sev)}">
+    <div class="sp-row-between">
+      <strong class="mono" style="font-size:13px;">${escHtml(v.id)}</strong>
+      <div style="display:flex; gap:4px; align-items:center;">
+        ${fixStatusBadge}
+        <span class="sp-badge sp-badge-${escHtml(sev.toLowerCase())}">${escHtml(sev)}</span>
+      </div>
+    </div>
+    <div class="mono" style="margin-top:4px; font-size:12px;">
+      ${escHtml(v.component_name)} <span class="sp-muted">${escHtml(v.component_version)}</span>${contBadge}${fixedPart}
+    </div>
+    ${summaryPart}
+  </div>`;
+}
+
+function renderSpCveList() {
+  const listEl = document.getElementById('sp-cve-list');
+  if (!listEl || !spVulnsData) return;
+  const allItems = spVulnsData.items || [];
+  if (allItems.length === 0) {
+    listEl.innerHTML = '<div class="sp-card sp-muted">既知の脆弱性は検出されていません。</div>';
+    return;
+  }
+  const sevFiltered = allItems.filter(v => {
+    const sev = (v.severity || 'UNKNOWN').toUpperCase();
+    return spVulnsSevFilter === 'ALL' || sev === spVulnsSevFilter;
+  });
+  const fixAvailItems = sevFiltered.filter(_isSpVulnFixAvailable);
+  const noFixItems = sevFiltered.filter(v => !_isSpVulnFixAvailable(v));
+
+  let html = '';
+  if (spVulnsFixFilter === 'ALL' || spVulnsFixFilter === 'FIX_AVAILABLE') {
+    html += `<div class="sp-cve-group-header">
+      <span>修正パッケージ提供済 (Fix Available)</span>
+      <span class="sp-badge sp-badge-fix-available">${fixAvailItems.length}</span>
+    </div>`;
+    html += fixAvailItems.length
+      ? fixAvailItems.map(_renderSpVulnCard).join('')
+      : '<div class="sp-card sp-muted">該当する修正パッケージ提供済の脆弱性はありません。</div>';
+  }
+  if (spVulnsFixFilter === 'ALL' || spVulnsFixFilter === 'NO_FIX') {
+    html += `<div class="sp-cve-group-header">
+      <span>修正パッケージ提供前 (No Fix Yet)</span>
+      <span class="sp-badge sp-badge-no-fix">${noFixItems.length}</span>
+    </div>`;
+    html += noFixItems.length
+      ? noFixItems.map(_renderSpVulnCard).join('')
+      : '<div class="sp-card sp-muted">該当する修正パッケージ提供前の脆弱性はありません。</div>';
+  }
+  listEl.innerHTML = html;
+}
+
+async function loadSpVulns(force) {
+  if (spVulnsData && !force) return;
+  const statusEl = document.getElementById('sp-cve-status');
+  const listEl = document.getElementById('sp-cve-list');
+  if (statusEl) statusEl.textContent = 'Loading vulnerabilities...';
+  if (listEl && !spVulnsData) listEl.innerHTML = '<div class="sp-card sp-muted">Loading vulnerabilities...</div>';
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/vulnerabilities`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    spVulnsData = data;
+    const items = data.items || [];
+    const fc = data.fix_counts || {
+      fix_available: items.filter(_isSpVulnFixAvailable).length,
+      no_fix: items.filter(v => !_isSpVulnFixAvailable(v)).length,
+    };
+    const fixChipsEl = document.getElementById('sp-cve-fix-chips');
+    if (fixChipsEl) {
+      fixChipsEl.innerHTML = `
+        <button type="button" class="sp-chip" data-fix="ALL" onclick="filterSpCvesByFix('ALL', this)">All (${data.total || 0})</button>
+        <button type="button" class="sp-chip" data-fix="FIX_AVAILABLE" onclick="filterSpCvesByFix('FIX_AVAILABLE', this)">修正提供済 (${fc.fix_available || 0})</button>
+        <button type="button" class="sp-chip" data-fix="NO_FIX" onclick="filterSpCvesByFix('NO_FIX', this)">修正提供前 (${fc.no_fix || 0})</button>
+      `;
+      fixChipsEl.querySelectorAll('.sp-chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.fix === spVulnsFixFilter);
+      });
+    }
+    const sc = data.sev_counts || {};
+    const badgesEl = document.getElementById('sp-cve-sev-badges');
+    if (badgesEl) {
+      badgesEl.innerHTML = `
+        <span class="sp-badge sp-badge-critical">C:${sc.CRITICAL || 0}</span>
+        <span class="sp-badge sp-badge-high">H:${sc.HIGH || 0}</span>
+        <span class="sp-badge sp-badge-medium">M:${sc.MEDIUM || 0}</span>
+        <span class="sp-badge sp-badge-low">L:${sc.LOW || 0}</span>
+      `;
+    }
+    const chipsEl = document.getElementById('sp-cve-sev-chips');
+    if (chipsEl) {
+      chipsEl.innerHTML = `
+        <button type="button" class="sp-chip" data-sev="ALL" onclick="filterSpCves('ALL', this)">All (${data.total || 0})</button>
+        <button type="button" class="sp-chip" data-sev="CRITICAL" onclick="filterSpCves('CRITICAL', this)">Critical (${sc.CRITICAL || 0})</button>
+        <button type="button" class="sp-chip" data-sev="HIGH" onclick="filterSpCves('HIGH', this)">High (${sc.HIGH || 0})</button>
+        <button type="button" class="sp-chip" data-sev="MEDIUM" onclick="filterSpCves('MEDIUM', this)">Medium (${sc.MEDIUM || 0})</button>
+        <button type="button" class="sp-chip" data-sev="LOW" onclick="filterSpCves('LOW', this)">Low (${sc.LOW || 0})</button>
+      `;
+      chipsEl.querySelectorAll('.sp-chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.sev === spVulnsSevFilter);
+      });
+    }
+    const tabBtn = document.querySelector('#sp-detail-tabs .sp-chip[data-tab="sbom"]');
+    if (tabBtn) tabBtn.textContent = `SBOM & CVEs (${data.total || 0})`;
+    renderSpCveList();
+    if (statusEl) statusEl.textContent = `Fix済 ${fc.fix_available || 0} · 未提供 ${fc.no_fix || 0} (計 ${items.length})`;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = 'Failed to load vulnerabilities';
+    if (listEl) listEl.innerHTML = `<div class="sp-alert sp-alert-error">脆弱性一覧の読み込みに失敗しました (${escHtml(err.message || 'error')})</div>`;
+  }
+}
+
+function filterSpCvesByFix(fixFilter, btn) {
+  spVulnsFixFilter = fixFilter || 'ALL';
+  document.querySelectorAll('#sp-cve-fix-chips .sp-chip').forEach(el => {
+    el.classList.toggle('active', el.dataset.fix === spVulnsFixFilter);
+  });
+  renderSpCveList();
+}
+
+function filterSpCves(severity, btn) {
+  spVulnsSevFilter = severity || 'ALL';
+  document.querySelectorAll('#sp-cve-sev-chips .sp-chip').forEach(el => {
+    el.classList.toggle('active', el.dataset.sev === spVulnsSevFilter);
+  });
+  renderSpCveList();
+}
+
+async function searchSpPackages(ev) {
+  ev.preventDefault();
+  const q = document.getElementById('sp-pkg-q')?.value || '';
+  const scope = document.getElementById('sp-pkg-scope')?.value || '';
+  const vStatus = document.getElementById('sp-pkg-vuln-status')?.value || '';
+  const outEl = document.getElementById('sp-pkg-results');
+  if (!outEl) return;
+  outEl.innerHTML = '<div class="sp-card sp-muted">Searching packages...</div>';
+  try {
+    const params = new URLSearchParams({
+      host_id: HOST_ID,
+      q,
+      scope,
+      vulnerable_only: vStatus === 'vulnerable' ? 'true' : 'false',
+      fix_status: (vStatus === 'fix_available' || vStatus === 'no_fix') ? vStatus : '',
+      limit: '100',
+    });
+    const res = await fetch('/api/v1/sbom/search?' + params.toString());
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      outEl.innerHTML = `<div class="sp-alert sp-alert-error">${escHtml(formatApiError(err, 'Search failed'))}</div>`;
+      return;
+    }
+    const items = await res.json();
+    outEl.innerHTML = items.map(c => {
+      const vulns = c.vulnerabilities || [];
+      const fixCnt = (typeof c.fix_available_vuln_count === 'number')
+        ? c.fix_available_vuln_count
+        : vulns.filter(_isSpVulnFixAvailable).length;
+      const noFixCnt = (typeof c.no_fix_vuln_count === 'number')
+        ? c.no_fix_vuln_count
+        : vulns.filter(v => !_isSpVulnFixAvailable(v)).length;
+      const targetTag = c.scope === 'container'
+        ? `<span class="sp-badge sp-badge-unknown">🐳 ${escHtml(c.container_name || c.container_id || 'container')}</span>`
+        : '';
+      const fixTag = fixCnt > 0 ? `<span class="sp-badge sp-badge-fix-available">Fixあり ${fixCnt}</span>` : '';
+      const noFixTag = noFixCnt > 0 ? `<span class="sp-badge sp-badge-no-fix">未提供 ${noFixCnt}</span>` : '';
+      const typeTag = (fixCnt === 0 && noFixCnt === 0)
+        ? `<span class="sp-badge sp-badge-unknown">${escHtml(c.pkg_type || 'pkg')}</span>`
+        : '';
+      return `<div class="sp-card">
+        <div class="sp-row-between">
+          <strong class="mono" style="word-break:break-all;">${escHtml(c.name)}</strong>
+          <div style="display:flex; gap:4px; flex-wrap:wrap;">
+            ${targetTag}${fixTag}${noFixTag}${typeTag}
+          </div>
+        </div>
+        <div class="sp-muted mono" style="margin-top:4px; word-break:break-all;">${escHtml(c.version || '-')}</div>
+      </div>`;
+    }).join('') || '<div class="sp-card sp-muted">一致するパッケージが見つかりません。</div>';
+  } catch (err) {
+    outEl.innerHTML = '<div class="sp-alert sp-alert-error">検索中に通信エラーが発生しました。</div>';
+  }
+}
+
+/* ---------- LOGS ---------- */
+function toggleSpLogSource() {
+  const src = document.getElementById('sp-l-source')?.value || 'journald';
+  const unitWrap = document.getElementById('sp-l-unit-wrap');
+  const prioEl = document.getElementById('sp-l-prio');
+  const pathWrap = document.getElementById('sp-l-path-wrap');
+  if (unitWrap) unitWrap.style.display = src === 'journald' ? '' : 'none';
+  if (prioEl) prioEl.style.display = src === 'journald' ? '' : 'none';
+  if (pathWrap) pathWrap.style.display = src === 'file' ? '' : 'none';
+}
+
+function appendSpLogLine(e) {
+  const box = document.getElementById('sp-log-output');
+  if (!box) return;
+  const line = `[${e.timestamp || ''}] ${e.unit ? e.unit + ' ' : ''}${e.message || ''}\n`;
+  box.textContent += line;
+  if (box.textContent.length > 200000) box.textContent = box.textContent.slice(-150000);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function searchSpLogs(ev) {
+  ev.preventDefault();
+  const box = document.getElementById('sp-log-output');
+  if (!box) return;
+  box.textContent = 'Searching...';
+  const params = new URLSearchParams({
+    source: document.getElementById('sp-l-source')?.value || 'journald',
+    unit: document.getElementById('sp-l-unit')?.value || '',
+    priority: document.getElementById('sp-l-prio')?.value || '',
+    path: document.getElementById('sp-l-path')?.value || '',
+    query: document.getElementById('sp-l-query')?.value || '',
+    limit: '200',
+  });
+  try {
+    const res = await fetch(`/api/v1/hosts/${HOST_ID}/logs/search?` + params.toString());
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      box.textContent = 'Error: ' + formatApiError(err, String(res.status));
+      return;
+    }
+    const data = await res.json();
+    box.textContent = '';
+    (data.entries || []).forEach(appendSpLogLine);
+    if (!(data.entries || []).length) box.textContent = '(No matching log entries)';
+  } catch (err) {
+    box.textContent = 'Error: ' + (err.message || String(err));
+  }
+}
+
+function stopSpLogTail() {
+  if (spLogTailWs) {
+    spLogTailWs.close();
+    spLogTailWs = null;
+  }
+  const btn = document.getElementById('sp-l-tail-btn');
+  if (btn) btn.textContent = 'Start Live Tail';
+}
+
+function toggleSpLogTail() {
+  const btn = document.getElementById('sp-l-tail-btn');
+  if (spLogTailWs) {
+    stopSpLogTail();
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const params = new URLSearchParams({
+    source: document.getElementById('sp-l-source')?.value || 'journald',
+    unit: document.getElementById('sp-l-unit')?.value || '',
+    priority: document.getElementById('sp-l-prio')?.value || '',
+    path: document.getElementById('sp-l-path')?.value || '',
+  });
+  const box = document.getElementById('sp-log-output');
+  if (box) box.textContent = '--- Live Tail Connected ---\n';
+  spLogTailWs = new WebSocket(`${proto}//${location.host}/ws/hosts/${HOST_ID}/logs/tail?${params.toString()}`);
+  if (btn) btn.textContent = 'Stop Live Tail';
+  spLogTailWs.onmessage = ev => {
+    try {
+      const obj = JSON.parse(ev.data);
+      if (obj.error) {
+        if (box) box.textContent += `[ERROR] ${obj.error}\n`;
+        return;
+      }
+      appendSpLogLine(obj);
+    } catch {
+      if (box) box.textContent += ev.data + '\n';
+    }
+  };
+  spLogTailWs.onclose = () => stopSpLogTail();
+}
+
+window.addEventListener('beforeunload', () => stopSpLogTail());
+loadSpMetrics('1h', document.querySelector('#sp-range-chips [data-range="1h"]'));
+
+function formatStatusDuration(sec) {
+  const total = Math.max(0, Math.floor(sec));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m`;
+  return `${secs}s`;
+}
+
+function refreshStatusDurations() {
+  const nowMs = Date.now();
+  document.querySelectorAll('[data-status-since]').forEach(el => {
+    const sinceMs = Date.parse(el.dataset.statusSince || '');
+    if (Number.isNaN(sinceMs)) return;
+    const prefix = el.dataset.statusPrefix || '';
+    el.textContent = prefix + formatStatusDuration((nowMs - sinceMs) / 1000);
+  });
+}
+
+refreshStatusDurations();
+setInterval(refreshStatusDurations, 30000);
+</script>
+{% endblock %}
